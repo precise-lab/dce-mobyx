@@ -11,14 +11,8 @@ Legacy -> DOLFINx mapping:
 
 .. note::
 
-   The z-division count is carried over from the legacy script unchanged, and
-   it is worth a look.  The box spans only the cropped slab
-   ``[zmin*hz, zmax*hz]`` but is still divided into ``data.shape[2]`` cells, so
-   the cells are much finer in z than in x/y (the earlier ``pipeline/`` version
-   meshed the *full* z extent, where ``data.shape`` was the consistent choice).
-   For isotropic cells the division count should be
-   ``(nx, ny, zmax - zmin)``.  Changing it alters the discretisation of every
-   downstream result, so it is left as-is here; pass ``--isotropic-z`` to opt in.
+   The box spans only the cropped slab ``[zmin*hz, zmax*hz]``, so z is divided
+   into ``zmax - zmin`` cells, keeping them the same size as in x and y. 
 """
 
 import argparse
@@ -38,9 +32,7 @@ sys.path.append(os.environ.get("MOBYX_BASE_DIR", os.path.join(_HERE, "..")))
 import mobyx  # noqa: E402
 
 
-def generate_structured_mesh(
-    input_fname, output_fname, z_bnds, isotropic_z=False, comm=MPI.COMM_WORLD
-):
+def generate_structured_mesh(input_fname, output_fname, z_bnds, comm=MPI.COMM_WORLD):
     with h5py.File(input_fname, "r") as fid:
         data_set = fid["/phantom"]
         h = np.asarray(data_set.attrs["spacing"], dtype=np.float64)
@@ -53,10 +45,8 @@ def generate_structured_mesh(
 
     z_bnds_mm = [z_bnds[0] * h[2], z_bnds[1] * h[2]]
 
-    if isotropic_z:
-        divisions = [data.shape[0], data.shape[1], int(z_bnds[1] - z_bnds[0])]
-    else:
-        divisions = list(data.shape)
+    # z is divided over the cropped slab only, so that cells stay isotropic.
+    divisions = [data.shape[0], data.shape[1], int(z_bnds[1] - z_bnds[0])]
 
     outer_mesh = dmesh.create_box(
         comm,
@@ -110,16 +100,8 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", default="moby_mesh.xdmf")
     parser.add_argument("--zmin", default=140, type=int)
     parser.add_argument("--zmax", default=410, type=int)
-    parser.add_argument(
-        "--isotropic-z",
-        action="store_true",
-        help="Divide z by (zmax - zmin) instead of data.shape[2]; see module docstring.",
-    )
 
     cl_args = parser.parse_args()
     generate_structured_mesh(
-        cl_args.fname,
-        cl_args.output,
-        [cl_args.zmin, cl_args.zmax],
-        isotropic_z=cl_args.isotropic_z,
+        cl_args.fname, cl_args.output, [cl_args.zmin, cl_args.zmax]
     )

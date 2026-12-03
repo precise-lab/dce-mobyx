@@ -149,18 +149,24 @@ difference 0.0), and the orientation is pinned independently on each side
 against an analytic `f(x,y,z) = x` — a mutual comparison alone could not catch
 an axis swap that both shared.
 
-### 3. Mesh z-resolution in `generate_mesh_structured.py` *(unchanged — please check)*
+### 3. Mesh z-resolution, now fixed in *both* packages *(affects results)*
 
-The legacy script crops the mesh to the slab `[zmin*hz, zmax*hz]` but still
-divides it into `data.shape[2]` cells, so cells are much finer in z than in
-x/y. The earlier `pipeline/` version meshed the *full* z extent, where
-`data.shape` was the consistent choice — the inconsistency appears to have come
-in with the cropping. For isotropic cells the division count should be
-`(nx, ny, zmax - zmin)`.
+The original script cropped the mesh to the slab `[zmin*hz, zmax*hz]` but still
+divided it into `data.shape[2]` cells, squeezing the full-volume cell count
+into the slab and making cells finer in z by a factor `nz / (zmax - zmin)`.
+(The earlier `pipeline/` version meshed the *full* z extent, where `data.shape`
+was the consistent choice — the mismatch arrived with the cropping.)
 
-This changes the discretisation of everything downstream, so the port **keeps
-the legacy behaviour** and adds an opt-in `--isotropic-z` flag. Worth a
-decision before the next production run.
+Both versions now divide z into `zmax - zmin` cells, so cells are isotropic:
+
+* [`pipeline2/generate_mesh_structured.py`](../pipeline2/generate_mesh_structured.py) (dolfin)
+* [`tests/generate_mesh_structured.py`](../tests/generate_mesh_structured.py) (dolfin, same script with different defaults)
+* [`mobyx/pipeline2/generate_mesh_structured.py`](pipeline2/generate_mesh_structured.py) (DOLFINx)
+
+With the production settings (`zmin=140`, `zmax=410`) this **reduces the cell
+count** by `nz / 270`, so meshes are coarser in z — and cheaper — than before.
+Any mesh generated with the old script, and everything computed on it, should
+be regenerated.
 
 ### 4. Minor
 
