@@ -111,6 +111,52 @@ asserts that layout at construction rather than assuming it.
 iterations on these small symmetric systems and is well below the float32
 precision at which `p0` is stored; pass `rtol=` or `solver_rtol=` to change it.
 
+## Additions beyond the port
+
+These have no `moby` counterpart; they were added for the MCX validation in
+[`../mcx_validation/`](../mcx_validation/).
+
+### `SlitGaussianBeam`
+
+A **collimated** slit beam with a Gaussian transverse profile:
+
+```
+S(x) = I0 · exp(-t²/2σ²) · exp(-μa·s) · d̂,    |z - z_s| ≤ H/2,  s > 0
+```
+
+with `s` the distance travelled from the source plane and `t` the in-plane
+offset from the slit axis. It is the exact analytic counterpart of an MCX
+`srctype="pattern"` launch over a rectangle that is Gaussian across the slit
+and uniform along it, and `mcx_validation/test_source.py` checks both against
+that closed form (UFL to 6e-16, MCX to 0.6%).
+
+Prefer it to `SlitBeam` when the source is a real slit. `SlitBeam` models a
+*diverging* line source with a `1/(2π s²)` falloff and a hard angular cutoff.
+That corresponds to no MCX source type, and the falloff is dimensionally wrong
+for a line source regardless — a line radiating into 3D falls off as `1/s`, not
+`1/s²`. `SlitBeam` is kept only because the legacy pipeline uses it.
+
+### `boundary.py` — Robin BC with a refractive-index step
+
+`moby` assumes the medium outside the tissue is index-matched, giving
+`D ∂φ/∂ν + φ/2 = ...`. With a mismatch (mouse against water, say) part of the
+diffuse flux reaching the surface is reflected back in:
+
+```
+D ∂φ/∂ν + φ/(2A) = 2S/(1 + R_eff),     A = (1 + R_eff)/(1 - R_eff)
+```
+
+`robin_coefficient(n_in, n_out)` returns `(A, R_eff)`, computing `R_eff` by
+direct quadrature of the Fresnel coefficients rather than the usual polynomial
+fit (`effective_reflection(..., polynomial=True)` gives the fit for comparison;
+the two differ by ~7% at `n = 1.4` against air). Tissue against water gives
+`A = 1.089`, so the surface term changes by 8%; tissue against air gives
+`A = 2.95`, matching the literature.
+
+Note the source convention: `S` here is the physical incident irradiance normal
+to the surface. The legacy pipeline's `Q0` sits in a convention where the same
+boundary condition reads `D ∂φ/∂ν + φ/2 = Q0/2`, i.e. `Q0 = 4S`.
+
 ## Differences you should know about before comparing results
 
 ### 1. The boundary source is integrated differently *(affects results)*

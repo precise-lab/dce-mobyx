@@ -19,13 +19,24 @@ needs the outward normal, which is :func:`ufl.FacetNormal` -- see the note in
 import numpy as np
 import ufl
 
-__all__ = ["ConeBeam", "SlitBeam", "BoundaryQ0Source"]
+__all__ = [
+    "ConeBeam",
+    "SlitBeam",
+    "SlitGaussianBeam",
+    "SlitDivergentBeam",
+    "BoundaryQ0Source",
+]
 
 #: Guards the 1/distance factors against a source sitting exactly on a mesh
 #: point.  Sources are placed well outside the domain, so this never perturbs a
 #: physical value; it only stops a degenerate configuration from poisoning the
 #: assembled vector with NaNs.
 _EPS = 1.0e-30
+
+#: Lower clamp on the along-beam distance of a diverging slit, whose field
+#: carries 1/s and t/s factors.  Large enough that the clamped reciprocal stays
+#: a tame finite number rather than overflowing.
+_SMALL = 1.0e-12
 
 
 class ConeBeam:
@@ -151,6 +162,265 @@ class SlitBeam:
         )
 
         return ufl.conditional(inside, 1.0, 0.0) * magnitude * r_xy
+
+
+class SlitGaussianBeam:
+    """A collimated slit beam with a Gaussian transverse profile.
+
+    This is the source model that corresponds to an MCX ``srctype="pattern"``
+    launch over a rectangle whose weights are uniform along the slit and
+    Gaussian across it: photons leave the source plane **collimated** along
+    ``d``, so the irradiance does not fall off with distance -- it is attenuated
+    only by absorption in the coupling medium.
+
+    .. math::
+
+       S(x) = I_0 \\,
+              \\exp\\!\\left(-\\frac{t^2}{2\\sigma^2}\\right)\\,
+              \\exp(-\\mu_a s)\\; \\hat d ,
+       \\qquad |z - z_s| \\le H/2, \\quad s > 0
+
+    where :math:`s = (x - x_s)\\cdot\\hat d` is the distance travelled from the
+    source plane and :math:`t = (x - x_s)\\cdot\\hat p` is the in-plane offset
+    from the slit axis (:math:`\\hat p = \\hat z \\times \\hat d`).
+
+    Contrast with :class:`SlitBeam`, which models a *diverging* line source with
+    a :math:`1/(2\\pi s^2)` falloff and a hard angular cutoff.  That geometry
+    does not correspond to any MCX source type, and its falloff is dimensionally
+    wrong for a line source besides (a line radiating into 3D falls off as
+    :math:`1/s`, not :math:`1/s^2`).  Prefer this class when matching MCX.
+
+    Parameters
+    ----------
+    x
+        A point on the slit axis, in the source plane.
+    d
+        Propagation direction.  Must be a unit vector perpendicular to the
+        z-axis, so that the slit itself is parallel to z.
+    height
+        Length of the slit along z.
+    sigma
+        Standard deviation of the Gaussian profile across the slit, in the same
+        length units as the mesh.
+    intensity
+        Peak irradiance :math:`I_0`, i.e. the value at :math:`t = 0, s = 0`.
+    mua
+        Absorption coefficient of the coupling medium (1/L).  Scattering in the
+        coupling medium is neglected, as it is for water.
+
+    Notes
+    -----
+    The total power through the source plane is
+    ``intensity * sigma * sqrt(2*pi) * height``; :meth:`normalised_intensity`
+    returns the ``intensity`` that makes it unity, which is what you want when
+    comparing against an MCX run normalised per unit launched energy.
+    """
+
+    def __init__(self, x, d, height, sigma, intensity, mua):
+        self.x = np.asarray(x, dtype=np.float64).flatten()
+        self.d = np.asarray(d, dtype=np.float64).flatten()
+
+        if abs(self.d[-1]) > 1e-12:
+            raise ValueError(
+                "SlitGaussianBeam: the slit must be parallel to the z-axis, so "
+                f"the propagation direction must lie in the x-y plane; got d = {self.d}"
+            )
+        norm = float(np.linalg.norm(self.d))
+        if abs(norm - 1.0) > 1e-8:
+            raise ValueError(
+                f"SlitGaussianBeam: direction must be a unit vector, got |d| = {norm}"
+            )
+        if sigma <= 0:
+            raise ValueError(f"SlitGaussianBeam: sigma must be positive, got {sigma}")
+
+        # In-plane unit normal to the propagation direction: p = z x d
+        self.p = np.array([-self.d[1], self.d[0], 0.0])
+
+        self.half_height = 0.5 * float(height)
+        self.sigma = float(sigma)
+        self.intensity = float(intensity)
+        self.mua = float(mua)
+
+    @staticmethod
+    def normalised_intensity(height, sigma):
+        """Peak intensity giving unit total power through the source plane."""
+        return 1.0 / (float(height) * float(sigma) * np.sqrt(2.0 * np.pi))
+
+    def total_power(self):
+        """Total power through the source plane (before any attenuation)."""
+        return (
+            self.intensity * 2.0 * self.half_height * self.sigma * np.sqrt(2.0 * np.pi)
+        )
+
+    def __call__(self, x):
+        """Return the UFL vector field S(x) for this beam."""
+        r = x - ufl.as_vector(self.x)
+        s = ufl.dot(r, ufl.as_vector(self.d))  # along the beam
+        t = ufl.dot(r, ufl.as_vector(self.p))  # across the slit
+        z_diff = r[2]
+
+        magnitude = (
+            self.intensity
+            * ufl.exp(-t * t / (2.0 * self.sigma * self.sigma))
+            * ufl.exp(-self.mua * s)
+        )
+        # Downstream of the source plane, and within the slit's z-extent.
+        inside = ufl.And(
+            ufl.le(abs(z_diff), self.half_height),
+            ufl.gt(s, 0.0),
+        )
+
+        return ufl.conditional(inside, 1.0, 0.0) * magnitude * ufl.as_vector(self.d)
+
+
+class SlitDivergentBeam:
+    r"""A slit of zero width whose spot is produced by an angular spread.
+
+    This is the source model that corresponds to an MCX ``srctype="slit"``
+    launch with ``srcparam2 = [sigma, 0, 0, 0]``: photons leave a *line* along
+    z, collimated along ``d`` apart from a Gaussian spread of the launch slope
+    across the slit, and none along it.  The illuminated width therefore grows
+    linearly with distance instead of staying fixed, which is what
+    :class:`SlitGaussianBeam` assumes.
+
+    Geometry.  Write :math:`s = (x - x_s)\cdot\hat d` for the distance along
+    the beam axis, :math:`t = (x - x_s)\cdot\hat p` for the offset across the
+    slit (:math:`\hat p = \hat z \times \hat d`), and :math:`u = t/s`.  Rays
+    do not mix in z, so the ray through a point left the slit at that point's
+    own height with slope exactly :math:`u`, having travelled
+    :math:`\sqrt{s^2 + t^2}` -- simply its distance from the slit line.  Its
+    direction is :math:`\hat v = (\hat d + u\hat p)/\sqrt{1+u^2}`.
+
+    The energy flux vector is then
+
+    .. math::
+
+       S(x) = \frac{P}{H}\,
+              \frac{g_\sigma(u)}{s}\,
+              \exp\!\left(-\mu_a\sqrt{s^2+t^2}\right)
+              \left(\hat d + u\,\hat p\right),
+       \qquad |z - z_s| \le H/2, \quad s > 0
+
+    with :math:`g_\sigma` the unit Gaussian of standard deviation
+    :math:`\sigma`.  The factor :math:`\sqrt{1+u^2}` that lengthens an
+    off-axis ray's path cancels against the one that normalises
+    :math:`\hat d + u\hat p`, which is why it does not appear.  The transverse
+    profile at distance :math:`s` is a Gaussian of standard deviation
+    :math:`\sigma s`, and the flux through any plane normal to :math:`\hat d`
+    integrates to :math:`P` before attenuation.
+
+    Contrast with :class:`SlitBeam`, which also diverges but with a
+    :math:`1/(2\pi s^2)` falloff and a hard angular cutoff.  That falloff is
+    dimensionally wrong for a line source -- a line radiating into 3D falls off
+    as :math:`1/s` -- and the hard cutoff matches no MCX source type.
+
+    Parameters
+    ----------
+    x
+        Centre of the slit.
+    d
+        Mean propagation direction.  Must be a unit vector perpendicular to the
+        z-axis, so that the slit itself is parallel to z.
+    height
+        Length of the slit along z.
+    divergence
+        Standard deviation of the launch *slope* :math:`\tan\theta` across the
+        slit.  This is dimensionless, and is exactly MCX's ``srcparam2[0]``.
+        Use :meth:`divergence_from_theta_1e2` to get it from a quoted
+        :math:`1/e^2` half-angle.
+    power
+        Total power radiated by the slit, before attenuation.
+    mua
+        Absorption coefficient of the coupling medium (1/L).  Scattering in the
+        coupling medium is neglected, as it is for water.
+
+    Notes
+    -----
+    There is no ``normalised_intensity`` counterpart to
+    :meth:`SlitGaussianBeam.normalised_intensity`: a line source has no finite
+    peak irradiance, so the beam is parametrised by its total power directly.
+    """
+
+    def __init__(self, x, d, height, divergence, power, mua):
+        self.x = np.asarray(x, dtype=np.float64).flatten()
+        self.d = np.asarray(d, dtype=np.float64).flatten()
+
+        if abs(self.d[-1]) > 1e-12:
+            raise ValueError(
+                "SlitDivergentBeam: the slit must be parallel to the z-axis, so "
+                f"the propagation direction must lie in the x-y plane; got d = {self.d}"
+            )
+        norm = float(np.linalg.norm(self.d))
+        if abs(norm - 1.0) > 1e-8:
+            raise ValueError(
+                f"SlitDivergentBeam: direction must be a unit vector, got |d| = {norm}"
+            )
+        if divergence <= 0:
+            raise ValueError(
+                f"SlitDivergentBeam: divergence must be positive, got {divergence}"
+            )
+        if height <= 0:
+            raise ValueError(f"SlitDivergentBeam: height must be positive, got {height}")
+
+        # In-plane unit normal to the propagation direction: p = z x d
+        self.p = np.array([-self.d[1], self.d[0], 0.0])
+
+        self.height = float(height)
+        self.half_height = 0.5 * float(height)
+        self.divergence = float(divergence)
+        self.power = float(power)
+        self.mua = float(mua)
+
+    @staticmethod
+    def divergence_from_theta_1e2(theta):
+        """Slope standard deviation giving a 1/e^2 half-angle of ``theta``.
+
+        A Gaussian in the slope, ``p(u) = exp(-u^2 / 2 sigma^2)``, falls to
+        1/e^2 of its peak at ``u = 2 sigma``, so ``sigma = tan(theta) / 2``.
+        """
+        return 0.5 * float(np.tan(theta))
+
+    def theta_1e2(self):
+        """Half-angle at which the angular profile has fallen to 1/e^2."""
+        return float(np.arctan(2.0 * self.divergence))
+
+    def spot_sigma(self, distance):
+        """Transverse standard deviation of the spot at ``distance`` from the slit."""
+        return self.divergence * float(distance)
+
+    def total_power(self):
+        """Total power radiated by the slit (before any attenuation)."""
+        return self.power
+
+    def __call__(self, x):
+        """Return the UFL vector field S(x) for this beam."""
+        r = x - ufl.as_vector(self.x)
+        s = ufl.dot(r, ufl.as_vector(self.d))  # along the beam
+        t = ufl.dot(r, ufl.as_vector(self.p))  # across the slit
+        z_diff = r[2]
+
+        # The source sits well outside the domain, so s is never small in
+        # practice; the guard only keeps a degenerate placement from putting
+        # infinities into the assembled vector through the 1/s and t/s factors.
+        s_pos = ufl.conditional(ufl.gt(s, _SMALL), s, _SMALL)
+        u = t / s_pos
+        dist = ufl.sqrt(s * s + t * t)  # distance from the slit line
+
+        g = ufl.exp(-u * u / (2.0 * self.divergence**2)) / (
+            self.divergence * np.sqrt(2.0 * np.pi)
+        )
+        magnitude = (
+            self.power / self.height * g / s_pos * ufl.exp(-self.mua * dist)
+        )
+        direction = ufl.as_vector(self.d) + u * ufl.as_vector(self.p)
+
+        # Downstream of the slit, and within the slit's z-extent.
+        inside = ufl.And(
+            ufl.le(abs(z_diff), self.half_height),
+            ufl.gt(s, 0.0),
+        )
+
+        return ufl.conditional(inside, 1.0, 0.0) * magnitude * direction
 
 
 class BoundaryQ0Source:

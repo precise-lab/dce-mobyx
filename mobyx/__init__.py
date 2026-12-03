@@ -19,12 +19,19 @@ from .pkModel import PKModel, AIF
 from .chromophore_decomposition import ChromophoreDecomposition, Chromophore
 
 from .femPhantom import FEMPhantom
-from .source import ConeBeam, SlitBeam, BoundaryQ0Source
+from .source import (
+    ConeBeam,
+    SlitBeam,
+    SlitGaussianBeam,
+    SlitDivergentBeam,
+    BoundaryQ0Source,
+)
 from .cartesianGridResampler import CartesianGridResampler
 from .meshMover import MeshMover
 
 # DOLFINx-specific utilities with no legacy equivalent
 from .numpy2fem import trilinear_sampler, numpy2MeshTags
+from .boundary import fresnel_reflectance, effective_reflection, robin_coefficient
 from .petsc_utils import KrylovSolver
 
 __all__ = [
@@ -36,10 +43,15 @@ __all__ = [
     "FEMPhantom",
     "ConeBeam",
     "SlitBeam",
+    "SlitGaussianBeam",
+    "SlitDivergentBeam",
     "BoundaryQ0Source",
     "CartesianGridResampler",
     "MeshMover",
     "trilinear_sampler",
     "numpy2MeshTags",
     "KrylovSolver",
+    "fresnel_reflectance",
+    "effective_reflection",
+    "robin_coefficient",
 ]
