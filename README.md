@@ -72,16 +72,29 @@ so the port does not silently change values at the grid boundary).
 ### Mass lumping
 
 The legacy forms lumped the absorption and Robin terms with
-`metadata={"representation": "quadrature"}, scheme="vertex"`. **FFCx has no
-vertex quadrature scheme.**
+`metadata={"representation": "quadrature"}, scheme="vertex"`. FFCx implements
+the same vertex rule, so these terms translate directly — only the spelling
+changes:
 
-For P1 on simplices, the vertex-quadrature mass matrix weighted by a DG0
-coefficient `w` is exactly diagonal with entries `∫ w φᵢ`. So the lumped
-operators are assembled as ordinary *load vectors* and added to the matrix
-diagonal with `Mat.setDiagonal(..., ADD_VALUES)`. This is an algebraic
-identity, not an approximation, and the test suite checks it both ways: within
-the legacy data (`diag(M_lumped) == assemble(mu_a*v*dx)`, agreeing to 5e-16)
-and across the two stacks (8.6e-16).
+```python
+# FEniCS 2019
+dx_lumped = ufl.dx(metadata={"quadrature_degree": 1,
+                             "representation": "quadrature"}, scheme="vertex")
+# DOLFINx
+dx_lump = ufl.Measure("dx", domain=mesh,
+                      metadata={"quadrature_rule": "vertex",
+                                "quadrature_degree": 1})
+```
+
+FFCx ignores the obsolete `representation` key, and UFL still maps the
+`scheme=` keyword onto `quadrature_rule`, so the legacy spelling works too.
+The rule is a deliberate FFCx feature — [`ffcx/ir/representation.py`](https://github.com/FEniCS/ffcx)
+notes it exists precisely because "the mass matrix is a simple diagonal
+matrix" — and it supports cell, facet and ridge integrals.
+
+The test suite asserts the assembled matrices are exactly diagonal (off-diagonal
+mass `0.000e+00`) and that their diagonals match the legacy vertex-scheme
+assembly to 4e-16.
 
 ### Mesh motion
 
@@ -109,8 +122,12 @@ depended on which exterior facet `BoundaryNormal` happened to visit last.
 
 The port integrates the right-hand side over facets with ordinary quadrature,
 where the normal is unambiguous. This is the one place where the port is
-deliberately *more accurate* rather than equivalent. Measured on the test
-phantom:
+deliberately *more accurate* rather than equivalent — it is a choice, not a
+limitation: the vertex rule is available here too (it is used for the
+left-hand side), and switching the RHS to `ds_lump` is a one-line change.
+Note that even then the port would not reproduce `moby` exactly, because
+`ufl.FacetNormal` is the facet's own normal while the legacy `BoundaryNormal`
+used a cell-based one. Measured on the test phantom:
 
 | quantity | relative difference vs legacy |
 | --- | --- |
@@ -193,7 +210,7 @@ comparison cannot be confounded by different tetrahedralisations, and
 quantities are compared in ordering-independent form (integrals, dof-vector
 extrema and norms, and fields resampled onto a fixed Cartesian grid).
 
-Current status — **16/16 checks pass at 1, 2, 3 and 4 MPI ranks**:
+Current status — **18/18 checks pass at 1, 2, 3 and 4 MPI ranks**:
 
 ```
 PASS  mesh cell count                    relerr=0.000e+00
@@ -203,7 +220,9 @@ PASS  mu_sp (int, min, max, norm)        relerr=1.098e-13
 PASS  mu_a (int, min, max, norm)         relerr=2.008e-14
 PASS  SlitBeam S0 integrals              relerr=1.901e-14
 PASS  legacy lumping identity            relerr=5.383e-16
-PASS  lumped absorption diagonal         relerr=8.614e-16
+PASS  lumped absorption is diagonal      0.000e+00  (vertex rule)
+PASS  lumped Robin is diagonal           0.000e+00  (vertex rule)
+PASS  lumped absorption diagonal         relerr=4.307e-16
 PASS  lumped Robin diagonal              relerr=2.313e-16
 PASS  resampler averages 8 offsets       (both packages)
 PASS  resampled mu_a grid                relerr=0.000e+00

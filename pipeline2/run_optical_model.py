@@ -17,7 +17,7 @@ from timeit import default_timer as timer
 import h5py
 import numpy as np
 import ufl
-from dolfinx import fem, la
+from dolfinx import fem
 from dolfinx.fem import petsc as fem_petsc
 from dolfinx.io import XDMFFile
 from mpi4py import MPI
@@ -177,8 +177,18 @@ if __name__ == "__main__":
     fluence = fem.Function(Vh_phi, name="Fluence")
     Asolver = mobyx.KrylovSolver(comm, "cg", "hypre_amg")
 
-    robin_diag = fem.assemble_vector(fem.form(half * phi_test * ufl.ds))
-    robin_diag.scatter_reverse(la.InsertMode.add)
+    # Vertex ("lumped") quadrature, the direct equivalent of the legacy
+    # dx_lumped / ds_lumped.
+    dx_lump = ufl.Measure(
+        "dx",
+        domain=mesh,
+        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
+    )
+    ds_lump = ufl.Measure(
+        "ds",
+        domain=mesh,
+        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
+    )
 
     b = fem_petsc.assemble_vector(fem.form(half * Q0 * phi_test * ufl.ds))
     b.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
@@ -190,8 +200,6 @@ if __name__ == "__main__":
     Mp0_solver = mobyx.KrylovSolver(comm, "cg", "jacobi")
     Mp0_solver.set_operator(Mp0)
 
-    n_owned_phi = Vh_phi.dofmap.index_map.size_local
-
     counter = resp_phase
 
     for imaging_time in np.arange(
@@ -202,16 +210,12 @@ if __name__ == "__main__":
         D = 1.0 / (3.0 * (mu_a + mu_sp))
 
         A = fem_petsc.assemble_matrix(
-            fem.form(D * ufl.inner(ufl.grad(phi_trial), ufl.grad(phi_test)) * dx_diff)
+            fem.form(
+                D * ufl.inner(ufl.grad(phi_trial), ufl.grad(phi_test)) * dx_diff
+                + ufl.inner(mu_a * phi_trial, phi_test) * dx_lump
+                + ufl.inner(half * phi_trial, phi_test) * ds_lump
+            )
         )
-        A.assemble()
-
-        absorb_diag = fem.assemble_vector(fem.form(mu_a * phi_test * ufl.dx))
-        absorb_diag.scatter_reverse(la.InsertMode.add)
-
-        diag = A.createVecLeft()
-        diag.array[:] = absorb_diag.array[:n_owned_phi] + robin_diag.array[:n_owned_phi]
-        A.setDiagonal(diag, addv=PETSc.InsertMode.ADD_VALUES)
         A.assemble()
 
         Asolver.set_operator(A)
@@ -253,4 +257,3 @@ if __name__ == "__main__":
 
         A.destroy()
         p0_rhs.destroy()
-        diag.destroy()

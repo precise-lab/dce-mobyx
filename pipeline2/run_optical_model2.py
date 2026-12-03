@@ -12,12 +12,13 @@ Porting notes
 
 Mass lumping
     The legacy forms used ``metadata={"representation": "quadrature"},
-    scheme="vertex"`` to lump the absorption and Robin terms.  FFCx has no
-    vertex quadrature scheme.  For P1 on simplices the vertex-quadrature mass
-    matrix weighted by a DG0 coefficient ``w`` is exactly diagonal with entries
-    ``\\int w \\phi_i``, so the lumped operators are assembled here as *load
-    vectors* and added to the matrix diagonal -- algebraically identical, and
-    verified against the legacy assembly in ``tests/``.
+    scheme="vertex"`` to lump the absorption and Robin terms.  FFCx implements
+    the same vertex rule -- spelled ``metadata={"quadrature_rule": "vertex",
+    "quadrature_degree": 1}`` -- so these terms translate directly.  (FFCx
+    ignores the obsolete ``representation`` key, and UFL still maps the
+    ``scheme=`` keyword onto ``quadrature_rule``, so the legacy spelling also
+    works.)  The resulting matrix is verified diagonal, and equal to the legacy
+    assembly, in ``tests/``.
 
 Boundary source
     The legacy right-hand side was also vertex-lumped, which required
@@ -39,7 +40,7 @@ from timeit import default_timer as timer
 import h5py
 import numpy as np
 import ufl
-from dolfinx import fem, la
+from dolfinx import fem
 from dolfinx.fem import petsc as fem_petsc
 from dolfinx.io import XDMFFile
 from mpi4py import MPI
@@ -244,20 +245,27 @@ if __name__ == "__main__":
     phi_trial, phi_test = ufl.TrialFunction(Vh_phi), ufl.TestFunction(Vh_phi)
     half = fem.Constant(mesh, PETSc.ScalarType(0.5))
 
-    # Fluence solve: preallocate solution, solver and the invariant Robin terms.
+    # Vertex ("lumped") quadrature, the direct equivalent of the legacy
+    # dx_lumped / ds_lumped.  FFCx implements this rule precisely because it
+    # makes the mass matrix diagonal.
+    dx_lump = ufl.Measure(
+        "dx",
+        domain=mesh,
+        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
+    )
+    ds_lump = ufl.Measure(
+        "ds",
+        domain=mesh,
+        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
+    )
+
+    # Fluence solve: preallocate solution and solver.
     fluence = fem.Function(Vh_phi, name="Fluence")
     Asolver = mobyx.KrylovSolver(comm, "cg", "hypre_amg")
 
-    # Robin contribution to the lumped diagonal, and the boundary source: both
-    # are time-independent, so assemble them once.
-    robin_diag_form = fem.form(half * phi_test * ufl.ds)
-    rhs_form = fem.form(half * Q0 * phi_test * ufl.ds)
-
-    b = fem_petsc.assemble_vector(rhs_form)
+    # The boundary source is time-independent, so assemble it once.
+    b = fem_petsc.assemble_vector(fem.form(half * Q0 * phi_test * ufl.ds))
     b.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
-
-    robin_diag = fem.assemble_vector(robin_diag_form)
-    robin_diag.scatter_reverse(la.InsertMode.add)
 
     # p0 projection: DG1 mass matrix, assembled once.
     p0 = fem.Function(Vh_p0, name="p0")
@@ -267,8 +275,6 @@ if __name__ == "__main__":
     Mp0_solver = mobyx.KrylovSolver(comm, "cg", "jacobi")
     Mp0_solver.set_operator(Mp0)
 
-    n_owned_phi = Vh_phi.dofmap.index_map.size_local
-
     for index, imaging_time in enumerate(imaging_times[:]):
         tic = timer()
         mu_a = femPhantom.compute_mu_a(wavelength, imaging_time, so2)
@@ -276,17 +282,10 @@ if __name__ == "__main__":
 
         Aform = fem.form(
             D * ufl.inner(ufl.grad(phi_trial), ufl.grad(phi_test)) * dx_diff
+            + ufl.inner(mu_a * phi_trial, phi_test) * dx_lump
+            + ufl.inner(half * phi_trial, phi_test) * ds_lump
         )
         A = fem_petsc.assemble_matrix(Aform)
-        A.assemble()
-
-        # Lumped absorption + Robin terms, added onto the diagonal.
-        absorb_diag = fem.assemble_vector(fem.form(mu_a * phi_test * ufl.dx))
-        absorb_diag.scatter_reverse(la.InsertMode.add)
-
-        diag = A.createVecLeft()
-        diag.array[:] = absorb_diag.array[:n_owned_phi] + robin_diag.array[:n_owned_phi]
-        A.setDiagonal(diag, addv=PETSc.InsertMode.ADD_VALUES)
         A.assemble()
 
         Asolver.set_operator(A)
@@ -329,7 +328,6 @@ if __name__ == "__main__":
 
         A.destroy()
         p0_rhs.destroy()
-        diag.destroy()
 
     if 0 == comm.rank:
         fid.close()
