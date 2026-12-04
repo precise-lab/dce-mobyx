@@ -20,6 +20,36 @@ Mass lumping
     works.)  The resulting matrix is verified diagonal, and equal to the legacy
     assembly, in ``tests/``.
 
+Beam model
+    The legacy ``SlitBeam`` modelled a diverging line source with a
+    ``1/(2 pi s^2)`` falloff and a hard angular cutoff.  That falloff is
+    dimensionally wrong for a line source -- a line radiating into 3D falls off
+    as ``1/s`` -- and the hard cutoff corresponds to no real illuminator.  It is
+    replaced here by :class:`mobyx.SlitDivergentBeam`, which is the beam MCX
+    launches as ``srctype="slit"`` and which is validated against it to better
+    than 0.5% in ``mcx_validation/``.  The slits keep their number (20), their
+    placement (a circle of radius 40 mm about the mesh centre) and their
+    orientation (inward, parallel to z); only the beam model changes.
+
+Boundary condition
+    The legacy surface terms were ``phi/2`` on the left and ``Q0/2`` on the
+    right.  Both are replaced by the index-corrected partial-current condition
+    used in ``mcx_validation/run_da.py``,
+
+    .. math::  D\\,\\partial_\\nu\\phi + \\frac{\\phi}{2A}
+               = \\frac{2 Q_0}{1 + R_{\\rm eff}},
+               \\qquad A = \\frac{1+R_{\\rm eff}}{1-R_{\\rm eff}},
+
+    with ``R_eff`` from Fresnel quadrature over the tissue/water index step
+    (:func:`mobyx.robin_coefficient`).  Two things change as a result.  The
+    left-hand side picks up the 8% index correction, ``1/2 -> 1/(2A)``.  The
+    right-hand side gains a factor ``4/(1+R_eff) ~= 3.8``: the legacy ``Q0/2``
+    is a factor of four below the partial-current form, which left the legacy
+    fluence low by that factor against a Monte Carlo reference.  The problem is
+    linear in the source, so this is a pure change of scale -- no spatial
+    feature of ``p0`` moves -- but absolute values are not comparable with
+    previously generated data.
+
 Boundary source
     The legacy right-hand side was also vertex-lumped, which required
     evaluating ``Q0`` *at a vertex* -- where the outward normal, and therefore
@@ -49,6 +79,13 @@ from petsc4py import PETSc
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.environ.get("MOBYX_BASE_DIR", os.path.join(_HERE, "..")))
 import mobyx  # noqa: E402
+
+#: Refractive indices either side of the mouse surface.  Tissue is the usual
+#: soft-tissue value and the coupling medium is water; the step between them is
+#: what the Robin coefficient corrects for.  Same values as
+#: ``mcx_validation/common.py``.
+N_TISSUE = 1.37
+N_WATER = 1.33
 
 
 def get_boundingbox(msh):
@@ -88,6 +125,18 @@ if __name__ == "__main__":
     )
     parser.add_argument("--start-time", type=float, default=-36.0)
     parser.add_argument("--end-time", type=float, default=684.01)
+    # Beam shape and strength.  The default divergence is the one validated
+    # against MCX in mcx_validation/; p0 is linear in the power, so its absolute
+    # value is a matter of convention and each slit is normalised to 1 W.
+    parser.add_argument(
+        "--slit-divergence", type=float, default=7.5, metavar="DEG",
+        help="angle at which a slit's angular profile falls to 1/e^2 of its "
+             "on-axis value, in degrees (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--slit-power", type=float, default=1.0, metavar="WATTS",
+        help="radiated power per slit (default: %(default)s)",
+    )
 
     args = parser.parse_args()
 
@@ -148,17 +197,35 @@ if __name__ == "__main__":
 
     center = 0.5 * (b_box[:, 0] + b_box[:, 1])
 
+    # 20 slits on a circle of radius `sources_distance` about the mesh centre,
+    # each parallel to z and pointing inwards -- unchanged from the legacy
+    # pipeline.  What changed is the beam each one emits: the legacy SlitBeam's
+    # 1/(2 pi s^2) falloff and hard angular cutoff are replaced by the Gaussian
+    # angular spread of a real slit, which is what MCX's srctype="slit" launches
+    # and what mcx_validation/ checks against it.  Neither the legacy cutoff
+    # angle nor its `intensity` carries over: the spread is a 1/e^2 angle rather
+    # than a cutoff, and a line source has no finite peak irradiance, so the
+    # beam is parametrised by its total power instead.
     slit_height = 20
     n_sources = 20
     sources_distance = 40
     sources_angles = np.linspace(0, 2.0 * np.pi, n_sources, endpoint=False)
-    theta_max = 9.5 * np.pi / 180.0
-    intensity = 100.0
+    slit_divergence = mobyx.SlitDivergentBeam.divergence_from_theta_1e2(
+        np.radians(args.slit_divergence)
+    )
+    source_power = args.slit_power
     source_mua = chromophoresDec.get_pure_mu_a(wavelength, [mobyx.Chromophore.WATER])[
         mobyx.Chromophore.WATER
     ]
     if 0 == comm.rank:
         print("Water mu_a: ", source_mua)
+        print(
+            f"Slits: {n_sources} x {source_power} W at radius "
+            f"{sources_distance} mm, H={slit_height} mm, divergence "
+            f"{slit_divergence:.6f} (slope) = {args.slit_divergence} deg at "
+            f"1/e^2, spot sigma {slit_divergence * sources_distance:.2f} mm at "
+            f"the centre"
+        )
 
     illumination = mobyx.BoundaryQ0Source(mesh)
     for isource in range(n_sources):
@@ -167,16 +234,32 @@ if __name__ == "__main__":
         )
         source_location = center - sources_distance * source_direction
         illumination.append(
-            mobyx.SlitBeam(
+            mobyx.SlitDivergentBeam(
                 source_location.flatten(),
                 source_direction.flatten(),
                 slit_height,
-                theta_max,
-                intensity,
+                slit_divergence,
+                source_power,
                 source_mua,
             )
         )
     Q0 = illumination()
+
+    # Partial-current (Robin) boundary condition, corrected for the refractive
+    # index step between tissue and the surrounding water.  Identical to
+    # mcx_validation/run_da.py:
+    #
+    #     D dphi/dnu + phi/(2A) = 2 Q0 / (1 + R_eff)
+    #
+    # The legacy pipeline used phi/2 and Q0/2, i.e. an index-matched surface
+    # term and a source four times below the partial-current form.
+    A_robin, r_eff = mobyx.robin_coefficient(N_TISSUE, N_WATER)
+    if 0 == comm.rank:
+        print(
+            f"Robin: n_tissue={N_TISSUE} n_water={N_WATER} -> "
+            f"R_eff={r_eff:.5f}, A={A_robin:.5f}, "
+            f"source gain={2.0 / (1.0 + r_eff):.5f}"
+        )
 
     # Stiffness term: D and the P1 gradients are cell-wise constant, so degree 0
     # quadrature is exact -- as in the legacy dx_diff.
@@ -243,7 +326,8 @@ if __name__ == "__main__":
         time_set.attrs["units"] = "s"
 
     phi_trial, phi_test = ufl.TrialFunction(Vh_phi), ufl.TestFunction(Vh_phi)
-    half = fem.Constant(mesh, PETSc.ScalarType(0.5))
+    robin = fem.Constant(mesh, PETSc.ScalarType(1.0 / (2.0 * A_robin)))
+    src_gain = fem.Constant(mesh, PETSc.ScalarType(2.0 / (1.0 + r_eff)))
 
     # Vertex ("lumped") quadrature, the direct equivalent of the legacy
     # dx_lumped / ds_lumped.  FFCx implements this rule precisely because it
@@ -264,7 +348,7 @@ if __name__ == "__main__":
     Asolver = mobyx.KrylovSolver(comm, "cg", "hypre_amg")
 
     # The boundary source is time-independent, so assemble it once.
-    b = fem_petsc.assemble_vector(fem.form(half * Q0 * phi_test * ufl.ds))
+    b = fem_petsc.assemble_vector(fem.form(src_gain * Q0 * phi_test * ufl.ds))
     b.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
 
     # p0 projection: DG1 mass matrix, assembled once.
@@ -283,7 +367,7 @@ if __name__ == "__main__":
         Aform = fem.form(
             D * ufl.inner(ufl.grad(phi_trial), ufl.grad(phi_test)) * dx_diff
             + ufl.inner(mu_a * phi_trial, phi_test) * dx_lump
-            + ufl.inner(half * phi_trial, phi_test) * ds_lump
+            + ufl.inner(robin * phi_trial, phi_test) * ds_lump
         )
         A = fem_petsc.assemble_matrix(Aform)
         A.assemble()
