@@ -101,6 +101,15 @@ def get_boundingbox(msh):
     return np.stack([gmin, gmax], axis=1)
 
 
+def h5_create(fname):
+    """Open ``fname`` for writing, creating its parent folder if needed.
+
+    Rank 0 only: the HDF5 output here is serial.
+    """
+    os.makedirs(os.path.dirname(fname) or ".", exist_ok=True)
+    return h5py.File(fname, "w")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="test_fluence", fromfile_prefix_chars="@"
@@ -187,7 +196,21 @@ if __name__ == "__main__":
     resampler_ind_ref = mobyx.CartesianGridResampler(Vh_m_ref, fov, N, subsampling=1)
 
     displacement = mover.compute_displacement(dt * resp_phase, dx_labels)
+    # Resampled on the reference (undeformed) mesh, i.e. before it is moved:
+    # shape (Nx, Ny, Nz, 3), the same component layout as the "motion" dataset
+    # of the motion-vector file.
     disp_np = mobyx.cartesian_grid_resample(displacement, fov, N, subsampling=1)
+    if 0 == comm.rank:
+        fname = f"disp/disp_{resp_phase:05d}.h5"
+        with h5_create(fname) as fid:
+            d_set = fid.create_dataset("displacement", data=disp_np, compression="lzf")
+            d_set.attrs["units"] = "mm"
+            d_set.attrs["spacing"] = (fov[:, 1] - fov[:, 0]) / np.array(N)
+            d_set.attrs["spacing_units"] = "mm"
+            d_set.attrs["fov"] = fov
+            d_set.attrs["phase"] = resp_phase
+            d_set.attrs["num_phases"] = number_resp_phases
+            d_set.attrs["dt"] = dt
     mover.move(displacement)
 
     Vh_phi = fem.functionspace(mesh, ("Lagrange", 1))
@@ -290,7 +313,7 @@ if __name__ == "__main__":
     if 0 == comm.rank:
         fname = f"indicator/indicator_{resp_phase:05d}.h5"
         spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        with h5py.File(fname, "w") as fid:
+        with h5_create(fname) as fid:
             for key in indicator_np:
                 i_set = fid.create_dataset(
                     key, data=indicator_np[key], compression="lzf"
@@ -305,7 +328,7 @@ if __name__ == "__main__":
     if 0 == comm.rank:
         fname = f"indicator/indicator_{resp_phase:05d}_ref.h5"
         spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        with h5py.File(fname, "w") as fid:
+        with h5_create(fname) as fid:
             for key in indicator_ref_np:
                 i_set = fid.create_dataset(
                     key, data=indicator_ref_np[key], compression="lzf"
@@ -324,7 +347,7 @@ if __name__ == "__main__":
     fid = None
     if 0 == comm.rank:
         fname = f"p0/p0_{resp_phase:05d}.h5"
-        fid = h5py.File(fname, "w")
+        fid = h5_create(fname)
         spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
         p0_size = tuple(N) + imaging_times.shape
         p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
@@ -351,7 +374,7 @@ if __name__ == "__main__":
     fid_ref = None
     if 0 == comm.rank:
         fname = f"ref/ref_{resp_phase:05d}.h5"
-        fid_ref = h5py.File(fname, "w")
+        fid_ref = h5_create(fname)
         spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
         p0_size = tuple(N) + imaging_times.shape
         p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
@@ -434,6 +457,7 @@ if __name__ == "__main__":
                     f"to converge! PETSc Reason code: {reason}"
                 )
                 fid.close()
+                fid_ref.close()
             comm.Abort(reason)
 
         p0_rhs = fem_petsc.assemble_vector(
@@ -468,3 +492,4 @@ if __name__ == "__main__":
 
     if 0 == comm.rank:
         fid.close()
+        fid_ref.close()
