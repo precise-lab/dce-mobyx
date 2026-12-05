@@ -181,8 +181,14 @@ if __name__ == "__main__":
     dt = mover.dt
     number_resp_phases = mover.nframes
 
-    if resp_phase > 0:
-        mover.move2(dt * resp_phase, dx_labels)
+    Vh_p0_ref = fem.functionspace(mesh, ("DG", 1))
+    Vh_m_ref = fem.functionspace(mesh, ("DG", 0))
+    resampler_p0_ref = mobyx.CartesianGridResampler(Vh_p0_ref, fov, N, subsampling=1)
+    resampler_ind_ref = mobyx.CartesianGridResampler(Vh_m_ref, fov, N, subsampling=1)
+
+    displacement = mover.compute_displacement(dt * resp_phase, dx_labels)
+    disp_np = mobyx.cartesian_grid_resample(displacement, fov, N, subsampling=1)
+    mover.move(displacement)
 
     Vh_phi = fem.functionspace(mesh, ("Lagrange", 1))
     Vh_m = fem.functionspace(mesh, ("DG", 0))
@@ -275,9 +281,11 @@ if __name__ == "__main__":
     mu_sp = femPhantom.compute_mu_sp(wavelength)
 
     indicator_np = {}
+    indicator_ref_np = {}
     for key in ["artery", "tumor", "tumor_core", "liver"]:
         indicator = femPhantom.computeIndicatorFunction(key)
         indicator_np[key] = resampler_ind(indicator)
+        indicator_ref_np[key] = resampler_ind_ref(indicator)
 
     if 0 == comm.rank:
         fname = f"indicator/indicator_{resp_phase:05d}.h5"
@@ -286,6 +294,21 @@ if __name__ == "__main__":
             for key in indicator_np:
                 i_set = fid.create_dataset(
                     key, data=indicator_np[key], compression="lzf"
+                )
+                i_set.attrs["spacing"] = spacing_indicator
+                i_set.attrs["spacing_units"] = "mm"
+                i_set.attrs["fov"] = fov
+                i_set.attrs["phase"] = resp_phase
+                i_set.attrs["num_phases"] = number_resp_phases
+                i_set.attrs["dt"] = dt
+
+    if 0 == comm.rank:
+        fname = f"indicator/indicator_{resp_phase:05d}_ref.h5"
+        spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
+        with h5py.File(fname, "w") as fid:
+            for key in indicator_ref_np:
+                i_set = fid.create_dataset(
+                    key, data=indicator_ref_np[key], compression="lzf"
                 )
                 i_set.attrs["spacing"] = spacing_indicator
                 i_set.attrs["spacing_units"] = "mm"
@@ -321,6 +344,33 @@ if __name__ == "__main__":
         p0_set.attrs["wavelength"] = wavelength
 
         time_set = fid.create_dataset(
+            "time", data=imaging_times.astype(np.float32), compression="lzf"
+        )
+        time_set.attrs["units"] = "s"
+
+    fid_ref = None
+    if 0 == comm.rank:
+        fname = f"ref/ref_{resp_phase:05d}.h5"
+        fid_ref = h5py.File(fname, "w")
+        spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
+        p0_size = tuple(N) + imaging_times.shape
+        p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
+        print("p0_size", p0_size)
+        print("p0_chunck_size", p0_chunck_size)
+        p0_ref_set = fid_ref.create_dataset(
+            "p0",
+            p0_size,
+            chunks=p0_chunck_size,
+            compression="lzf",
+            dtype=np.float32,
+        )
+        p0_ref_set.attrs["spacing"] = spacing
+        p0_ref_set.attrs["spacing_units"] = "mm"
+        p0_ref_set.attrs["fov"] = fov
+        p0_ref_set.attrs["resp_phase"] = resp_phase
+        p0_ref_set.attrs["wavelength"] = wavelength
+
+        time_set = fid_ref.create_dataset(
             "time", data=imaging_times.astype(np.float32), compression="lzf"
         )
         time_set.attrs["units"] = "s"
@@ -396,6 +446,7 @@ if __name__ == "__main__":
         p0.x.scatter_forward()
 
         p0_np = resampler_p0(p0)
+        p0_ref_np = resampler_p0_ref(p0)
         toc = timer()
         tictoc = toc - tic
 
@@ -409,6 +460,8 @@ if __name__ == "__main__":
         if 0 == comm.rank:
             p0_set[:, :, :, index] = p0_np
             fid.flush()
+            p0_ref_set[:, :, :, index] = p0_ref_np
+            fid_ref.flush()
 
         A.destroy()
         p0_rhs.destroy()
