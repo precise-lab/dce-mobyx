@@ -1,4 +1,4 @@
-"""Build a structured tetrahedral mesh of the MOBY phantom (DOLFINx port).
+"""Build a structured mesh of the MOBY phantom (DOLFINx port).
 
 Port of ``pipeline2/generate_mesh_structured.py``.
 
@@ -9,10 +9,29 @@ Legacy -> DOLFINx mapping:
 * ``hippylib.numpy2MeshFunction``    -> :func:`mobyx.numpy2MeshTags`
 * ``MeshFunction`` written to XDMF   -> ``MeshTags`` via ``write_meshtags``
 
+Cell type
+---------
+``--cell-type tetrahedron`` (the default) splits every voxel into six
+tetrahedra, which is what the rest of the pipeline has always been given.
+``--cell-type hexahedron`` keeps one cell per voxel instead.
+
+The two meshes have the *same vertices*; only the connectivity differs.  So the
+hexahedral mesh carries the same number of P1/Q1 degrees of freedom while
+holding about six times fewer cells, which makes cell-wise data (the labels, the
+DG0 optical properties) six times smaller and assembly correspondingly cheaper.
+It is also the honest shape for this geometry: the phantom is a voxel grid, and
+a hexahedron is a voxel.
+
+What it costs: Q1 on a hexahedron is trilinear rather than linear, so it is not
+the same discretisation, and a mesh that is deformed by the motion model is no
+longer guaranteed to have planar faces.  Treat a switch of cell type as a change
+of forward model, not a free optimisation -- it needs the same re-validation any
+other such change would.
+
 .. note::
 
    The box spans only the cropped slab ``[zmin*hz, zmax*hz]``, so z is divided
-   into ``zmax - zmin`` cells, keeping them the same size as in x and y. 
+   into ``zmax - zmin`` cells, keeping them the same size as in x and y.
 """
 
 import argparse
@@ -32,7 +51,21 @@ sys.path.append(os.environ.get("MOBYX_BASE_DIR", os.path.join(_HERE, "..")))
 import mobyx  # noqa: E402
 
 
-def generate_structured_mesh(input_fname, output_fname, z_bnds, comm=MPI.COMM_WORLD):
+CELL_TYPES = {
+    "tetrahedron": dmesh.CellType.tetrahedron,
+    "hexahedron": dmesh.CellType.hexahedron,
+}
+
+
+def generate_structured_mesh(input_fname, output_fname, z_bnds,
+                             cell_type="tetrahedron", comm=MPI.COMM_WORLD):
+    try:
+        cell = CELL_TYPES[cell_type]
+    except KeyError:
+        raise ValueError(
+            f"cell_type must be one of {sorted(CELL_TYPES)}, got {cell_type!r}"
+        ) from None
+
     with h5py.File(input_fname, "r") as fid:
         data_set = fid["/phantom"]
         h = np.asarray(data_set.attrs["spacing"], dtype=np.float64)
@@ -57,7 +90,7 @@ def generate_structured_mesh(input_fname, output_fname, z_bnds, comm=MPI.COMM_WO
             ),
         ],
         divisions,
-        cell_type=dmesh.CellType.tetrahedron,
+        cell_type=cell,
     )
 
     np_mask = data > 0
@@ -83,6 +116,7 @@ def generate_structured_mesh(input_fname, output_fname, z_bnds, comm=MPI.COMM_WO
     n_cells = msh.comm.allreduce(msh.topology.index_map(tdim).size_local, op=MPI.SUM)
     n_verts = msh.comm.allreduce(msh.topology.index_map(0).size_local, op=MPI.SUM)
     if comm.rank == 0:
+        print("Cell type: ", cell_type)
         print("Number of elements: ", n_cells)
         print("Number of vertices: ", n_verts)
 
@@ -100,8 +134,12 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", default="moby_mesh.xdmf")
     parser.add_argument("--zmin", default=140, type=int)
     parser.add_argument("--zmax", default=410, type=int)
+    parser.add_argument("--cell-type", default="tetrahedron",
+                        choices=sorted(CELL_TYPES),
+                        help="six tets per voxel, or one hexahedron per voxel")
 
     cl_args = parser.parse_args()
     generate_structured_mesh(
-        cl_args.fname, cl_args.output, [cl_args.zmin, cl_args.zmax]
+        cl_args.fname, cl_args.output, [cl_args.zmin, cl_args.zmax],
+        cell_type=cl_args.cell_type,
     )

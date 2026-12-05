@@ -24,8 +24,11 @@ import numpy as np
 from dolfinx import fem, geometry
 from mpi4py import MPI
 
-__all__ = ["CartesianGridResampler"]
+__all__ = ["CartesianGridResampler", "cartesian_grid_resample"]
 
+def cartesian_grid_resample(f: fem.Function, fov, N, subsampling: int = 0):
+    resampler = CartesianGridResampler(f.function_space, fov, N, subsampling)
+    return resampler(f)
 
 class CartesianGridResampler:
     """Resample a DOLFINx :class:`~dolfinx.fem.Function` onto a voxel grid.
@@ -144,25 +147,36 @@ class CartesianGridResampler:
     def __call__(self, f: fem.Function):
         """Resample ``f``; returns the voxel volume on rank 0 and ``None`` elsewhere.
 
-        Points outside the mesh contribute zero, matching the legacy behaviour
-        of an interpolation matrix with an empty row.
+        The volume has shape ``(Nx, Ny, Nz)`` for a scalar field and
+        ``(Nx, Ny, Nz, *value_shape)`` otherwise, e.g. ``(Nx, Ny, Nz, 3)`` for a
+        displacement.  Points outside the mesh contribute zero, matching the
+        legacy behaviour of an interpolation matrix with an empty row.
         """
         comm = self.comm
         rescale = 1.0 / len(self._plans)
+        value_shape = tuple(f.function_space.value_shape)
+        value_size = int(np.prod(value_shape, dtype=np.int64))
         out = None
 
         if comm.rank == 0:
-            out = np.zeros(int(np.prod(self.N)), dtype=np.float64)
+            out = np.zeros((int(np.prod(self.N)), value_size), dtype=np.float64)
 
         for plan in self._plans:
-            if plan["points"].shape[0] > 0:
-                vals = f.eval(plan["points"], plan["cells"]).reshape(-1)
+            npts = plan["points"].shape[0]
+            if npts > 0:
+                vals = f.eval(plan["points"], plan["cells"])
             else:
-                vals = np.zeros(0, dtype=np.float64)
-            vals = np.ascontiguousarray(vals, dtype=np.float64)
+                vals = np.zeros((0, value_size), dtype=np.float64)
+            vals = np.ascontiguousarray(vals, dtype=np.float64).reshape(npts, value_size)
 
-            counts, displs = plan["counts"], plan["displs"]
-            recv = np.empty(int(counts.sum()), dtype=np.float64) if comm.rank == 0 else None
+            # The plan counts points; each point carries value_size doubles.
+            counts = plan["counts"] * value_size
+            displs = plan["displs"] * value_size
+            recv = (
+                np.empty((int(plan["counts"].sum()), value_size), dtype=np.float64)
+                if comm.rank == 0
+                else None
+            )
             comm.Gatherv(
                 vals,
                 [recv, counts, displs, MPI.DOUBLE] if comm.rank == 0 else None,
@@ -173,5 +187,5 @@ class CartesianGridResampler:
                 np.add.at(out, plan["gathered_indices"], rescale * recv)
 
         if comm.rank == 0:
-            return np.reshape(out, self.N).astype(np.float32)
+            return np.reshape(out, (*self.N, *value_shape)).astype(np.float32)
         return None
