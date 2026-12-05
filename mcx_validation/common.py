@@ -74,7 +74,8 @@ ZMIN, ZMAX = 140, 410
 def _tissue_table():
     """Per-label (g, mu_s_ref, ref_wavelength, b_exponent) from the moby CSV."""
     here = os.path.dirname(os.path.abspath(__file__))
-    fname = os.path.join(here, "..", "mobyx", "mobyx", "tissue_composition.csv")
+    # the mobyx package sits next to this directory and carries its own data
+    fname = os.path.join(os.path.dirname(here), "mobyx", "tissue_composition.csv")
     table = {}
     with open(fname, newline="") as fid:
         for row in csv.DictReader(fid):
@@ -251,6 +252,194 @@ def source_geometry(labels, spacing, origin,
         x_center=float(x_c),
         power=float(SOURCE_POWER),
     )
+
+
+def beam_irradiance(source, water, x, y, z):
+    """Fluence rate of the divergent slit in a clear medium, on a point cloud.
+
+    The closed form the whole comparison is anchored on: ``run_mcx`` validates
+    the Monte Carlo against it, ``test_source`` asserts that the magnitude of
+    :class:`mobyx.SlitDivergentBeam` *is* it, and the internal-source model
+    below uses it as the ballistic beam it converts.
+
+    ``s`` is the distance downstream of the slit plane and ``t`` the offset
+    across the slit; the ray through a point leaves the slit at the same ``z``,
+    so the slit height enters only as a top-hat cutoff.  The ``sqrt(1+u^2)``
+    that lengthens an off-axis ray's path cancels against the one that
+    normalises its direction, which is why no such factor appears here.
+    """
+    pos = np.asarray(source["position"], dtype=np.float64)
+    d = np.asarray(source["direction"], dtype=np.float64)
+    if not np.allclose(d, [1.0, 0.0, 0.0]):
+        raise NotImplementedError(
+            f"beam_irradiance assumes the beam points along +x, got {d}"
+        )
+    sigma = float(source["divergence"])
+    half = 0.5 * float(source["height"])
+
+    s = x - pos[0]
+    t = y - pos[1]
+    s_safe = np.where(s > 0.0, s, np.inf)
+    u = t / s_safe
+    sec = np.sqrt(1.0 + u * u)
+    g = np.exp(-0.5 * (u / sigma) ** 2) / (sigma * np.sqrt(2.0 * np.pi))
+    # sec is the path a ray of slope u covers per unit advance in s: this is the
+    # fluence rate, not the axial flux component, because what scatters is the
+    # fluence.  s * sec is just the straight-line distance from the slit.
+    phi = (source["power"] / source["height"]) * g / s_safe * sec
+    phi *= np.exp(-water["mua"] * np.sqrt(s * s + t * t))
+    return np.where((s > 0.0) & (np.abs(z - pos[2]) <= half), phi, 0.0)
+
+
+def ballistic_source(labels, spacing, origin, media, water, source,
+                     step=0.25):
+    r"""Volumetric source density for the "internal source" diffusion model.
+
+    The boundary-influx model injects the beam as a *diffuse* flux at the
+    surface, which is wrong by construction: the beam is collimated and only
+    becomes diffuse after about one transport mean free path.  The standard
+    alternative leaves the boundary source-free and puts an isotropic source
+    inside the tissue, where the collimated beam actually scatters:
+
+        q(r) = mu_s'(r) . phi_coll(r),
+        phi_coll(r) = phi_beam(r) . exp(-int_entry^r mu_t' dl),
+        mu_t' = mu_a + mu_s'.
+
+    The *reduced* coefficients are what make this "a source one mean free path
+    deep": the deposition profile along a ray is ``mu_s' exp(-mu_t' l)``, whose
+    mean depth is ``1/mu_t' ~= 1/mu_s'``.  Attenuating with the unreduced
+    ``mu_t`` instead would extinguish the beam within ~0.01 mm and put the
+    source straight back on the surface, which is the thing this model exists to
+    avoid.  The depth actually achieved is measured and returned rather than
+    assumed.
+
+    The rays are straight lines out of the slit.  The slit has no angular spread
+    along its own axis, so the ray reaching a point at height ``z`` left the slit
+    at that same ``z`` and the fan is two-dimensional in every z-plane.  That is
+    what makes the line integral cheap: each slice is resampled onto a polar
+    grid centred on the slit, the integral along a ray becomes a cumulative sum
+    down the radius, and the result is mapped back to the voxels.  The cost is
+    O(voxels), not O(voxels x steps).
+
+    ``beam_irradiance`` already carries ``exp(-mu_a^water L)`` over the entire
+    path from the slit, so the part of that path lying inside the body is
+    divided back out before the tissue attenuation is applied.
+
+    Returns ``(q, info)``: the source density in W/mm^3 on the voxel grid, and a
+    dict of diagnostics -- the power converted to a diffuse source, the power
+    absorbed ballistically before it ever scattered, and the mean and median
+    depth at which the source was deposited.
+    """
+    from scipy.ndimage import map_coordinates
+
+    labels = np.asarray(labels)
+    spacing = np.asarray(spacing, dtype=np.float64)
+    origin = np.asarray(origin, dtype=np.float64)
+    body = labels > 0
+
+    mut = np.zeros(labels.shape, dtype=np.float64)
+    mus = np.zeros(labels.shape, dtype=np.float64)
+    for label, m in media.items():
+        sel = labels == label
+        mus[sel] = m["musp"]
+        mut[sel] = m["mua"] + m["musp"]
+
+    pos = np.asarray(source["position"], dtype=np.float64)
+    half = 0.5 * float(source["height"])
+    nx, ny, nz = labels.shape
+    xs = origin[0] + (np.arange(nx) + 0.5) * spacing[0]
+    ys = origin[1] + (np.arange(ny) + 0.5) * spacing[1]
+    zs = origin[2] + (np.arange(nz) + 0.5) * spacing[2]
+
+    # Voxel centres, as a fan coordinate about the slit
+    Xc, Yc = np.meshgrid(xs, ys, indexing="ij")
+    rad_c = np.hypot(Xc - pos[0], Yc - pos[1])
+    ang_c = np.arctan2(Yc - pos[1], Xc - pos[0])
+
+    slab = np.flatnonzero(np.abs(zs - pos[2]) <= half)
+    lit = body[:, :, slab].any(axis=2)
+    if not lit.any():
+        raise RuntimeError("the slit illuminates no body voxel")
+
+    # Only the angular/radial window the body occupies has to be traced.
+    dr = step * float(spacing.min())
+    r_lo = max(rad_c[lit].min() - dr, 0.0)
+    r_hi = rad_c[lit].max() + dr
+    a_lo, a_hi = ang_c[lit].min(), ang_c[lit].max()
+    n_rad = int(np.ceil((r_hi - r_lo) / dr)) + 1
+    da = dr / max(r_hi, dr)
+    n_ang = int(np.ceil((a_hi - a_lo) / da)) + 2
+    a_lo -= 0.5 * da
+    rad = r_lo + dr * np.arange(n_rad)
+    ang = a_lo + da * np.arange(n_ang)
+
+    Xp = pos[0] + rad[None, :] * np.cos(ang[:, None])
+    Yp = pos[1] + rad[None, :] * np.sin(ang[:, None])
+    coords = np.stack([(Xp - origin[0]) / spacing[0] - 0.5,
+                       (Yp - origin[1]) / spacing[1] - 0.5])
+    back = np.stack([(ang_c - a_lo) / da, (rad_c - r_lo) / dr])
+
+    tau = np.zeros(labels.shape, dtype=np.float64)   # int mu_t' dl in tissue
+    ell = np.zeros(labels.shape, dtype=np.float64)   # path length in tissue
+    for k in slab:
+        if not body[:, :, k].any():
+            continue
+        for src, dest in ((mut[:, :, k], tau), (body[:, :, k].astype(np.float64), ell)):
+            # Nearest-neighbour, not linear: the medium is piecewise constant
+            # over voxels, so a voxel occupies its whole cell.  Interpolating
+            # linearly instead starts the attenuation at the first voxel
+            # *centre*, which shortens every ray by half a voxel and inflates
+            # the source by exp(mu_t' h / 2) -- 5% at 0.3 mm voxels.
+            #
+            # "grid-constant", not "constant": with plain "constant" scipy
+            # treats everything outside [0, n-1] -- i.e. outside the voxel
+            # *centres* -- as cval even at order 0, which puts the half-voxel
+            # back.  "grid-constant" uses the cell extent [-0.5, n-0.5].
+            pol = map_coordinates(src, coords, order=0, mode="grid-constant",
+                                  cval=0.0)
+            # Cumulative trapezoid up to each sample: this puts an entry face
+            # midway between the samples that bracket it, which is the unbiased
+            # estimate.  The residual error is O(dr), with no systematic sign.
+            cum = (np.cumsum(pol, axis=1) - 0.5 * pol) * dr
+            dest[:, :, k] = map_coordinates(cum, back, order=1, mode="nearest")
+
+    Z = np.broadcast_to(zs, labels.shape)
+    X = xs[:, None, None]
+    Y = ys[None, :, None]
+    phi = beam_irradiance(source, water, X, Y, Z)
+    # beam_irradiance attenuated with water over the whole ray; undo that over
+    # the stretch inside the body and attenuate with the tissue instead.
+    coll = phi * np.exp(water["mua"] * ell - tau)
+    q = np.where(body, mus * coll, 0.0)
+
+    dV = float(np.prod(spacing))
+    power = float(q.sum() * dV)
+    # The part of the beam absorbed before it ever scatters.  The diffusion
+    # field cannot carry it -- it is not diffuse light -- but MCX's voxel
+    # fluence does, so the energy budgets only close once it is added back.
+    mua = np.zeros(labels.shape, dtype=np.float64)
+    for label, m in media.items():
+        mua[labels == label] = m["mua"]
+    ballistic = float(np.where(body, mua * coll, 0.0).sum() * dV)
+    if power > 0:
+        w = q[body] * dV
+        depth = ell[body]
+        order = np.argsort(depth)
+        cw = np.cumsum(w[order])
+        mean_depth = float((w * depth).sum() / power)
+        median_depth = float(depth[order][np.searchsorted(cw, 0.5 * cw[-1])])
+    else:
+        mean_depth = median_depth = float("nan")
+    musp_typ = float(np.median(mus[body]))
+    info = dict(
+        converted_power=power,
+        ballistic_absorbed=ballistic,
+        mean_depth=mean_depth,
+        median_depth=median_depth,
+        transport_mfp=1.0 / musp_typ if musp_typ > 0 else float("nan"),
+        n_radial=int(n_rad), n_angular=int(n_ang), step_mm=float(dr),
+    )
+    return q, info
 
 
 def build_mesh(labels, spacing, origin, comm):

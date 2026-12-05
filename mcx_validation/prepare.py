@@ -26,9 +26,8 @@ import ufl
 from dolfinx import fem
 from mpi4py import MPI
 
-sys.path.append(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mobyx")
-)
+# the repo's mobyx package lives one directory up, next to this one
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mobyx  # noqa: E402
 
 import common  # noqa: E402

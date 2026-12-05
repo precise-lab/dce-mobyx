@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Full MCX vs diffusion-approximation validation.
 #
+# Runs the Monte Carlo reference once and both DA source models against it:
+# the boundary influx the pipeline uses, and an internal source deposited one
+# transport mean free path inside the tissue.
+#
 #   ./run_all.sh [downsample] [nphoton] [mpi_ranks]
 #
 # Needs the `dolfinx` conda environment (dolfinx + mobyx + pmcx) and a CUDA GPU.
@@ -31,9 +35,15 @@ run python run_mcx.py --setup "$OUT/setup" --nphoton "$NPHOTON"
 
 echo
 echo "=============================================================="
-echo " 3. diffusion approximation (mobyx / DOLFINx)"
+echo " 3a. diffusion approximation, diffuse influx at the surface"
 echo "=============================================================="
-run mpirun -n "$RANKS" python run_da.py --setup "$OUT/setup"
+run mpirun -n "$RANKS" python run_da.py --setup "$OUT/setup" --source robin
+
+echo
+echo "=============================================================="
+echo " 3b. diffusion approximation, internal source one mfp deep"
+echo "=============================================================="
+run mpirun -n "$RANKS" python run_da.py --setup "$OUT/setup" --source internal
 
 echo
 echo "=============================================================="

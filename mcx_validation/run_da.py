@@ -13,26 +13,45 @@ refractive-index step between mouse tissue and the surrounding water,
    D\\,\\partial_\\nu\\phi + \\frac{\\phi}{2A} = \\frac{2S}{1+R_{\\rm eff}},
    \\qquad A = \\frac{1+R_{\\rm eff}}{1-R_{\\rm eff}},
 
-see :mod:`mobyx.boundary`.  ``S`` is the irradiance the slit delivers to the
-surface, ``S = max(-n . S_vec, 0)``, with ``S_vec`` the flux of
-:class:`mobyx.SlitDivergentBeam` -- the same divergent slit MCX launches,
+see :mod:`mobyx.boundary`.
+
+Two source models are implemented, selected with ``--source``.
+
+``robin`` (default) -- the beam enters as a diffuse influx at the surface,
+``S = max(-n . S_vec, 0)`` with ``S_vec`` the flux of
+:class:`mobyx.SlitDivergentBeam`, the same divergent slit MCX launches,
 attenuated over the water standoff by ``exp(-mu_a^water L)`` along each ray.
+This is what the pipeline does.  It is wrong by construction near the entry
+face: the real beam is collimated, and an isotropic influx has a large fraction
+of its flux pointing straight back out, so much of the light leaves again
+instead of penetrating.
 
-Two things are worth being explicit about, because they bound how well this can
-possibly agree with MCX:
+``internal`` -- the boundary is left source-free and the beam is deposited
+*inside* the tissue as an isotropic source
+``q(r) = mu_s'(r) phi_coll(r)``, with ``phi_coll`` the collimated beam
+attenuated by the reduced ``mu_t' = mu_a + mu_s'``.  The deposition peaks about
+one transport mean free path below the surface, which is where a collimated
+beam actually becomes diffuse.  See :func:`common.ballistic_source`; the mean
+depth achieved is measured and printed every run.
 
-* The DA injects the beam as a *diffuse* influx at the surface.  The real beam
-  is collimated and only becomes diffuse after roughly one transport mean free
-  path, so disagreement is expected within ~1/mu_s' of the entry point.
+Neither model changes the operator, only the right-hand side, so the difference
+between the two is purely how the light gets in.
+
+Other things worth being explicit about:
+
 * The discretisation is the pipeline's: P1 elements, cell-wise constant optical
   properties, vertex-lumped absorption and Robin terms.
 * ``max(-n . S_vec, 0)`` lights every front-facing facet, with no test for
   whether the body occludes it.  MCX's photons are blocked by whatever they hit
   first, so limbs and folds that shadow the trunk are lit here and dark there.
+  The internal source has the same blind spot: the ray integral accumulates
+  ``mu_t'`` through whatever it passes, so a limb in front of the trunk does
+  shadow it, but only by its attenuation, and the beam is never occluded by
+  geometry the ray does not traverse.
 
 Usage
 -----
-    python run_da.py [--setup out/setup] [--subsampling 1]
+    python run_da.py [--setup out/setup] [--source robin|internal]
 """
 
 import argparse
@@ -42,13 +61,13 @@ import sys
 import numpy as np
 import ufl
 from dolfinx import fem
+from dolfinx import mesh as dmesh
 from dolfinx.fem import petsc as fem_petsc
 from mpi4py import MPI
 from petsc4py import PETSc
 
-sys.path.append(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mobyx")
-)
+# the repo's mobyx package lives one directory up, next to this one
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mobyx  # noqa: E402
 
 import common  # noqa: E402
@@ -72,6 +91,29 @@ def piecewise_constant(V, tags, media, key):
         if cells.size == 0:
             continue
         f.x.array[dofmap[cells, 0]] = props[key]
+    f.x.scatter_forward()
+    return f
+
+
+def grid_to_dg0(V, grid, spacing, origin):
+    """DG0 field holding ``grid`` sampled at each cell's midpoint.
+
+    The mesh is built by splitting voxels, so every cell lies inside exactly one
+    voxel and a nearest-voxel lookup is exact, not an interpolation.
+    """
+    msh = V.mesh
+    tdim = msh.topology.dim
+    imap = msh.topology.index_map(tdim)
+    cells = np.arange(imap.size_local + imap.num_ghosts, dtype=np.int32)
+    mids = dmesh.compute_midpoints(msh, tdim, cells)
+
+    idx = np.floor((mids[:, :3] - np.asarray(origin)) / np.asarray(spacing))
+    idx = idx.astype(np.int64)
+    for d in range(3):
+        np.clip(idx[:, d], 0, grid.shape[d] - 1, out=idx[:, d])
+
+    f = fem.Function(V, name="q")
+    f.x.array[V.dofmap.list[cells, 0]] = grid[idx[:, 0], idx[:, 1], idx[:, 2]]
     f.x.scatter_forward()
     return f
 
@@ -128,16 +170,36 @@ def main(args):
         power=source["power"],
         mua=water["mua"],
     )
-    illumination = mobyx.BoundaryQ0Source(msh)
-    illumination.append(beam)
-    S = illumination()
-
     if rank0:
-        print(f"source  : power={beam.total_power():.4f} W, "
+        print(f"source  : {args.source} model, power={beam.total_power():.4f} W, "
               f"divergence={beam.divergence:.6f} (slope), 1/e^2 half-angle "
               f"{np.degrees(beam.theta_1e2()):.2f} deg")
         print(f"          spot sigma {beam.spot_sigma(source['standoff']):.2f} mm "
               f"at the front face ({source['standoff']:.2f} mm away)")
+
+    S = q_int = None
+    if args.source == "robin":
+        illumination = mobyx.BoundaryQ0Source(msh)
+        illumination.append(beam)
+        S = illumination()
+    else:
+        # Every rank builds the same grid from the same inputs; it is pure
+        # numpy on data all ranks already hold, so this needs no communication
+        # and the DG0 field it produces is identical everywhere.
+        q_grid, q_info = common.ballistic_source(
+            labels, spacing, origin, media, water, source
+        )
+        q_int = grid_to_dg0(Vh_m, q_grid, spacing, origin)
+        del q_grid
+        if rank0:
+            print(f"          converted {q_info['converted_power']:.4f} W into a "
+                  f"diffuse source inside the tissue "
+                  f"({100*q_info['converted_power']/source['power']:.1f}% of "
+                  f"launched)")
+            print(f"          deposition depth: mean "
+                  f"{q_info['mean_depth']:.3f} mm, median "
+                  f"{q_info['median_depth']:.3f} mm, against a transport mfp of "
+                  f"{q_info['transport_mfp']:.3f} mm")
 
     # ---- weak form -------------------------------------------------------
     u, v = ufl.TrialFunction(Vh_phi), ufl.TestFunction(Vh_phi)
@@ -162,7 +224,12 @@ def main(args):
         + ufl.inner(mua * u, v) * dx_lump
         + ufl.inner(robin * u, v) * ds_lump
     )
-    L = src_gain * S * v * ds
+    if args.source == "robin":
+        L = src_gain * S * v * ds
+    else:
+        # Source-free boundary; the light is already inside.  The vertex rule is
+        # exact here -- q is cell-wise constant and v is linear.
+        L = q_int * v * dx_lump
 
     Amat = fem_petsc.assemble_matrix(fem.form(a))
     Amat.assemble()
@@ -178,11 +245,19 @@ def main(args):
     if solver.converged_reason < 0:
         raise SystemExit(f"DA solve diverged: PETSc reason {solver.converged_reason}")
 
-    # Power actually delivered to the surface, as a sanity figure
-    p_in = comm.allreduce(fem.assemble_scalar(fem.form(S * ds)), op=MPI.SUM)
+    # Power the model actually injected, as a sanity figure: through the
+    # surface for the Robin model, into the volume for the internal one.
+    if args.source == "robin":
+        p_in = comm.allreduce(fem.assemble_scalar(fem.form(S * ds)), op=MPI.SUM)
+        where = "onto the mouse surface"
+    else:
+        p_in = comm.allreduce(
+            fem.assemble_scalar(fem.form(q_int * dx_lump)), op=MPI.SUM
+        )
+        where = "deposited inside the tissue"
     if rank0:
         print(f"solve   : {its} CG iterations")
-        print(f"          power onto the mouse surface = {p_in:.4f} W "
+        print(f"          power {where} = {p_in:.4f} W "
               f"({100*p_in/source['power']:.1f}% of launched)")
 
     # ---- resample onto the MCX voxel grid --------------------------------
@@ -198,12 +273,23 @@ def main(args):
         body = labels > 0
         print(f"\nfluence in body: min={grid[body].min():.4g} "
               f"max={grid[body].max():.4g} mean={grid[body].mean():.4g} /mm^2")
-        out = os.path.join(os.path.dirname(args.setup) or ".", "da_fluence.npz")
+        name = args.out or (
+            "da_fluence.npz" if args.source == "robin"
+            else "da_internal_fluence.npz"
+        )
+        out = os.path.join(os.path.dirname(args.setup) or ".", name)
+        extra = {}
+        if args.source == "internal":
+            extra = dict(ballistic_absorbed=q_info["ballistic_absorbed"],
+                         deposition_mean_depth=q_info["mean_depth"],
+                         deposition_median_depth=q_info["median_depth"],
+                         transport_mfp=q_info["transport_mfp"],
+                         converted_power=q_info["converted_power"])
         np.savez_compressed(
             out, fluence=grid.astype(np.float32), spacing=spacing, origin=origin,
             A=A, r_eff=r_eff, divergence=beam.divergence, n_tet=n_cells,
-            n_dofs=n_dofs,
-            power_in=p_in, iterations=its,
+            n_dofs=n_dofs, source_model=args.source,
+            power_in=p_in, iterations=its, **extra,
         )
         print(f"wrote {out}")
 
@@ -213,4 +299,9 @@ if __name__ == "__main__":
     ap.add_argument("--setup", default="out/setup")
     ap.add_argument("--subsampling", type=int, default=1,
                     help="0 = voxel centres, 1 = average over 8 Gauss points")
+    ap.add_argument("--source", choices=("robin", "internal"), default="robin",
+                    help="diffuse influx at the surface, or an isotropic source "
+                         "deposited one transport mfp inside")
+    ap.add_argument("--out", default=None,
+                    help="output file name (default depends on --source)")
     main(ap.parse_args())

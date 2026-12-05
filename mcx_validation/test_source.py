@@ -25,6 +25,7 @@ Monte Carlo is validated against cannot drift apart.
 Run in the ``dolfinx`` environment:  python test_source.py
 """
 
+import os
 import sys
 
 import numpy as np
@@ -32,7 +33,8 @@ import ufl
 from dolfinx import fem, mesh as dmesh
 from mpi4py import MPI
 
-sys.path.append("../mobyx")
+# the repo's mobyx package lives one directory up, next to this one
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mobyx  # noqa: E402
 
 I0, SIGMA, HEIGHT, MUA = 0.05, 2.0, 20.0, 0.002
@@ -282,11 +284,86 @@ def part4_mcx_slit():
           f"max {100*np.max(rel):.1f}% over {m.sum()} voxels)")
 
 
+def part5_internal_source():
+    """The ballistic source of the internal-source DA model.
+
+    Checked against closed forms on a homogeneous slab, where every quantity it
+    reports is known analytically.  Along a ray the collimated beam decays as
+    ``exp(-mu_t' l)``, so of the power that enters, a fraction
+    ``1 - exp(-mu_t' L)`` is extinguished, split between scattering and
+    absorption in the ratio ``mu_s' : mu_a``, and the path length at which the
+    scattered part is deposited has mean
+    ``1/mu_t' - L e^{-mu_t' L} / (1 - e^{-mu_t' L})``.
+    """
+    print("--- 5. internal (ballistic) source ---")
+    import common
+
+    mua, musp = 0.03, 0.30
+    mut = mua + musp
+    L = 12.0                       # slab thickness, 4 transport mfp
+    h = 0.25
+    # Big enough across the beam to catch all of it: 4 sigma at the far face,
+    # and taller than the slit so the top-hat is fully contained.
+    x0, y0, z0 = 0.0, -16.0, -12.0
+    nx, ny, nz = int(L / h), int(32.0 / h), int(24.0 / h)
+    labels = np.ones((nx, ny, nz), dtype=np.int32)
+    spacing = np.array([h, h, h])
+    origin = np.array([x0, y0, z0])
+
+    source = dict(model="divergent_slit", position=[-40.0, 0.0, 0.0],
+                  direction=[1.0, 0.0, 0.0], height=HEIGHT, divergence=DIV,
+                  power=POWER)
+    media = {1: dict(mua=mua, musp=musp)}
+    water = dict(mua=0.0)          # no standoff attenuation, so P_in = P
+
+    # (a) the irradiance used by the source is the same closed form the rest of
+    #     this file is anchored on
+    rng = np.random.default_rng(3)
+    pts = np.stack([XS_D[0] + rng.uniform(1.0, 60.0, 20000),
+                    XS_D[1] + rng.uniform(-12.0, 12.0, 20000),
+                    XS_D[2] + rng.uniform(-0.6 * HEIGHT, 0.6 * HEIGHT, 20000)],
+                   axis=1)
+    src0 = dict(source, position=list(XS_D), direction=list(D))
+    got = common.beam_irradiance(src0, dict(mua=MUA),
+                                 pts[:, 0], pts[:, 1], pts[:, 2])
+    want = np.linalg.norm(analytic_div(pts), axis=1)
+    scale = want.max()
+    check("beam_irradiance is |S| of the divergent slit",
+          float(np.abs(got - want).max() / scale), 1e-12)
+
+    q, info = common.ballistic_source(labels, spacing, origin, media, water,
+                                      source)
+
+    ext = POWER * (1.0 - np.exp(-mut * L))
+    check("converted power = (mu_s'/mu_t') x extinction",
+          abs(info["converted_power"] - musp / mut * ext) / (musp / mut * ext),
+          2e-2)
+    check("ballistic absorption = (mu_a/mu_t') x extinction",
+          abs(info["ballistic_absorbed"] - mua / mut * ext) / (mua / mut * ext),
+          2e-2)
+
+    want_depth = 1.0 / mut - L * np.exp(-mut * L) / (1.0 - np.exp(-mut * L))
+    check("mean deposition depth = 1/mu_t' (truncated at the slab)",
+          abs(info["mean_depth"] - want_depth) / want_depth, 2e-2)
+    print(f"      (deposited at mean depth {info['mean_depth']:.3f} mm, "
+          f"closed form {want_depth:.3f} mm, 1/mu_t' = {1/mut:.3f} mm)")
+
+    # (b) a thick slab puts the source exactly one mean free path deep
+    L2 = 40.0
+    n2 = int(L2 / h)
+    q2, info2 = common.ballistic_source(
+        np.ones((n2, ny, nz), dtype=np.int32), spacing, origin, media, water,
+        source)
+    check("thick slab: mean deposition depth = 1/mu_t'",
+          abs(info2["mean_depth"] - 1.0 / mut) * mut, 2e-2)
+
+
 if __name__ == "__main__":
     part1_ufl()
     part2_mcx()
     part3_divergent()
     part4_mcx_slit()
+    part5_internal_source()
     print()
     if _failures:
         print(f"{len(_failures)} FAILED: {_failures}")
