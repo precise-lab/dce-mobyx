@@ -184,24 +184,8 @@ class MeshMover:
         solver.destroy()
         return disp
 
-    def compute_displacement(self, time):
-        """Extend the imposed displacement using the ``interpolated`` mask."""
-        imposed = self.get_imposed(time)
-        disp_DG0 = self.get_displacement(time, self.vDG0, n_smoothing_steps=3)
 
-        uh, vh = ufl.TrialFunction(self.ref_Vh), ufl.TestFunction(self.ref_Vh)
-        ten = fem.Constant(self.mesh, PETSc.ScalarType(10.0))
-
-        a = (
-            ufl.inner(ufl.sym(ufl.grad(uh)), ufl.sym(ufl.grad(vh))) * ufl.dx
-            + ufl.inner(ufl.div(uh), ufl.div(vh)) * ufl.dx
-            + ufl.inner(uh, vh) * ten * imposed * ufl.dx
-        )
-        L = ufl.inner(disp_DG0, vh) * ten * imposed * ufl.dx
-
-        return self._solve_extension(a, L)
-
-    def compute_displacement2(self, time, dx):
+    def compute_displacement(self, time, dx):
         """Extend the imposed displacement using tissue labels instead of a mask.
 
         ``dx`` must be a ``ufl.Measure`` carrying the cell labels as
@@ -240,7 +224,7 @@ class MeshMover:
     # ------------------------------------------------------------------
     # moving the mesh
     # ------------------------------------------------------------------
-    def _apply(self, d):
+    def move(self, d):
         """Move the mesh to ``orig_coords + d``, then report the cell volumes."""
         if self.verbose:
             d_np = np.abs(d.x.array.reshape(-1, self.gdim))
@@ -270,13 +254,10 @@ class MeshMover:
         if self.comm.rank == 0:
             print(vmin, " ", vmax)
 
-    def move(self, time):
-        """Move the mesh using the mask-based displacement extension."""
-        self._apply(self.compute_displacement(time))
 
     def move2(self, time, dx):
         """Move the mesh using the label-based displacement extension."""
-        self._apply(self.compute_displacement2(time, dx))
+        self._apply(self.compute_displacement(time, dx))
 
     def reset(self):
         """Restore the undeformed configuration."""

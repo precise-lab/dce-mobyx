@@ -26,7 +26,7 @@ from .source import (
     SlitDivergentBeam,
     BoundaryQ0Source,
 )
-from .cartesianGridResampler import CartesianGridResampler
+from .cartesianGridResampler import CartesianGridResampler, cartesian_grid_resample
 from .meshMover import MeshMover
 
 # DOLFINx-specific utilities with no legacy equivalent
