@@ -109,6 +109,95 @@ def h5_create(fname):
     os.makedirs(os.path.dirname(fname) or ".", exist_ok=True)
     return h5py.File(fname, "w")
 
+def read_mesh_labels(comm, fname):
+    with XDMFFile(comm, fname, "r") as fid:
+        mesh = fid.read_mesh(name="mesh")
+        geo_dim = mesh.geometry.dim
+        mesh.topology.create_connectivity(geo_dim, geo_dim)
+        c_labels = fid.read_meshtags(mesh, name="c_labels")
+
+    # Facet connectivity is needed for exterior facet integrals.
+    mesh.topology.create_connectivity(geo_dim - 1, geo_dim)
+
+    dx_labels = ufl.Measure("dx", domain=mesh, subdomain_data=c_labels)
+
+    return mesh, c_labels, dx_labels
+
+def h5_write_displacement_field(comm, disp, fov, N, resp_phase, number_resp_phases, dt):
+    # Resampled on the reference (undeformed) mesh, i.e. before it is moved:
+    # shape (Nx, Ny, Nz, 3), the same component layout as the "motion" dataset
+    # of the motion-vector file.
+    disp_np = mobyx.cartesian_grid_resample(disp, fov, N, subsampling=1)
+    if 0 == comm.rank:
+        fname = f"disp/disp_{resp_phase:05d}.h5"
+        with h5_create(fname) as fid:
+            d_set = fid.create_dataset("displacement", data=disp_np, compression="lzf")
+            d_set.attrs["units"] = "mm"
+            d_set.attrs["spacing"] = (fov[:, 1] - fov[:, 0]) / np.array(N)
+            d_set.attrs["spacing_units"] = "mm"
+            d_set.attrs["fov"] = fov
+            d_set.attrs["phase"] = resp_phase
+            d_set.attrs["num_phases"] = number_resp_phases
+            d_set.attrs["dt"] = dt
+     
+def h5_write_indicator(comm, indicator, fov, N, resp_phase, number_resp_phases, dt, ref=False):
+    resampler = mobyx.CartesianGridResampler(indicator["artery"].function_space, fov, N, subsampling=1)
+    indicator_np = dict((k, resampler(ind)) for k, ind in indicator.items())
+    if 0 == comm.rank:
+        if ref:
+            fname = f"indicator/indicator_{resp_phase:05d}_ref.h5"
+        else:
+            fname = f"indicator/indicator_{resp_phase:05d}.h5"
+        spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
+        with h5_create(fname) as fid:
+            for key in indicator_np:
+                i_set = fid.create_dataset(
+                    key, data=indicator_np[key], compression="lzf"
+                )
+                i_set.attrs["spacing"] = spacing_indicator
+                i_set.attrs["spacing_units"] = "mm"
+                i_set.attrs["fov"] = fov
+                i_set.attrs["phase"] = resp_phase
+                i_set.attrs["num_phases"] = number_resp_phases
+                i_set.attrs["dt"] = dt
+
+
+def h5_create_p0(comm, imaging_times, fov, N, resp_phase, number_resp_phases, dt, wavelength, ref=False):
+    fid = None
+    p0_set = None
+    if 0 == comm.rank:
+        if ref:
+            fname = f"p0_ref/p0_{resp_phase:05d}_ref.h5"
+        else:
+            fname = f"p0/p0_{resp_phase:05d}.h5"
+        fid = h5_create(fname)
+        spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
+        p0_size = tuple(N) + imaging_times.shape
+        p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
+        print("p0_size", p0_size)
+        print("p0_chunck_size", p0_chunck_size)
+        p0_set = fid.create_dataset(
+            "p0",
+            p0_size,
+            chunks=p0_chunck_size,
+            compression="lzf",
+            dtype=np.float32,
+        )
+        p0_set.attrs["spacing"] = spacing
+        p0_set.attrs["spacing_units"] = "mm"
+        p0_set.attrs["fov"] = fov
+        p0_set.attrs["resp_phase"] = resp_phase
+        p0_set.attrs["num_phases"] = number_resp_phases
+        p0_set.attrs["dt"] = dt
+        p0_set.attrs["wavelength"] = wavelength
+
+        time_set = fid.create_dataset(
+            "time", data=imaging_times.astype(np.float32), compression="lzf"
+        )
+        time_set.attrs["units"] = "s"
+
+    return fid, p0_set
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -175,42 +264,15 @@ if __name__ == "__main__":
     chromophoresDec = mobyx.ChromophoreDecomposition.fromFile(verbose=(0 == comm.rank))
     chromophoresDec.setThBConcentration(tissueComposition.c_thb_b)
 
-    with XDMFFile(comm, args.mesh, "r") as fid:
-        mesh = fid.read_mesh(name="mesh")
-        geo_dim = mesh.geometry.dim
-        mesh.topology.create_connectivity(geo_dim, geo_dim)
-        c_labels = fid.read_meshtags(mesh, name="c_labels")
-
-    # Facet connectivity is needed for exterior facet integrals.
-    mesh.topology.create_connectivity(geo_dim - 1, geo_dim)
-
-    dx_labels = ufl.Measure("dx", domain=mesh, subdomain_data=c_labels)
+    mesh, c_labels, dx_labels = read_mesh_labels(comm, args.mesh)
+    mesh_ref, c_labels_ref, dx_labels_ref = read_mesh_labels(comm, args.mesh)
 
     mover = mobyx.MeshMover(mesh, args.disp, verbose=True)
     dt = mover.dt
     number_resp_phases = mover.nframes
 
-    Vh_p0_ref = fem.functionspace(mesh, ("DG", 1))
-    Vh_m_ref = fem.functionspace(mesh, ("DG", 0))
-    resampler_p0_ref = mobyx.CartesianGridResampler(Vh_p0_ref, fov, N, subsampling=1)
-    resampler_ind_ref = mobyx.CartesianGridResampler(Vh_m_ref, fov, N, subsampling=1)
-
     displacement = mover.compute_displacement(dt * resp_phase, dx_labels)
-    # Resampled on the reference (undeformed) mesh, i.e. before it is moved:
-    # shape (Nx, Ny, Nz, 3), the same component layout as the "motion" dataset
-    # of the motion-vector file.
-    disp_np = mobyx.cartesian_grid_resample(displacement, fov, N, subsampling=1)
-    if 0 == comm.rank:
-        fname = f"disp/disp_{resp_phase:05d}.h5"
-        with h5_create(fname) as fid:
-            d_set = fid.create_dataset("displacement", data=disp_np, compression="lzf")
-            d_set.attrs["units"] = "mm"
-            d_set.attrs["spacing"] = (fov[:, 1] - fov[:, 0]) / np.array(N)
-            d_set.attrs["spacing_units"] = "mm"
-            d_set.attrs["fov"] = fov
-            d_set.attrs["phase"] = resp_phase
-            d_set.attrs["num_phases"] = number_resp_phases
-            d_set.attrs["dt"] = dt
+    h5_write_displacement_field(comm, displacement, fov, N, resp_phase, number_resp_phases, dt)
     mover.move(displacement)
 
     Vh_phi = fem.functionspace(mesh, ("Lagrange", 1))
@@ -218,7 +280,11 @@ if __name__ == "__main__":
     Vh_p0 = fem.functionspace(mesh, ("DG", 1))
 
     resampler_p0 = mobyx.CartesianGridResampler(Vh_p0, fov, N, subsampling=1)
-    resampler_ind = mobyx.CartesianGridResampler(Vh_m, fov, N, subsampling=1)
+    
+
+    Vh_p0_ref = fem.functionspace(mesh_ref, ("DG", 1))
+    Vh_m_ref = fem.functionspace(mesh_ref, ("DG", 0))
+    resampler_p0_ref = mobyx.CartesianGridResampler(Vh_p0_ref, fov, N, subsampling=1)
 
     b_box = get_boundingbox(mesh)
     if 0 == comm.rank:
@@ -303,100 +369,22 @@ if __name__ == "__main__":
     so2 = femPhantom.compute_oxygen_saturation(sat_map)
     mu_sp = femPhantom.compute_mu_sp(wavelength)
 
-    indicator_np = {}
-    indicator_ref_np = {}
+    indicator = {}
+    indicator_ref = {}
     for key in ["artery", "tumor", "tumor_core", "liver"]:
-        indicator = femPhantom.computeIndicatorFunction(key)
-        indicator_np[key] = resampler_ind(indicator)
-        indicator_ref_np[key] = resampler_ind_ref(indicator)
+        indicator[key] = femPhantom.computeIndicatorFunction(key)
+        indicator_ref[key] = fem.Function(Vh_m_ref)
+        indicator_ref[key].x.array[:] = indicator[key].x.array
 
-    if 0 == comm.rank:
-        fname = f"indicator/indicator_{resp_phase:05d}.h5"
-        spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        with h5_create(fname) as fid:
-            for key in indicator_np:
-                i_set = fid.create_dataset(
-                    key, data=indicator_np[key], compression="lzf"
-                )
-                i_set.attrs["spacing"] = spacing_indicator
-                i_set.attrs["spacing_units"] = "mm"
-                i_set.attrs["fov"] = fov
-                i_set.attrs["phase"] = resp_phase
-                i_set.attrs["num_phases"] = number_resp_phases
-                i_set.attrs["dt"] = dt
-
-    if 0 == comm.rank:
-        fname = f"indicator/indicator_{resp_phase:05d}_ref.h5"
-        spacing_indicator = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        with h5_create(fname) as fid:
-            for key in indicator_ref_np:
-                i_set = fid.create_dataset(
-                    key, data=indicator_ref_np[key], compression="lzf"
-                )
-                i_set.attrs["spacing"] = spacing_indicator
-                i_set.attrs["spacing_units"] = "mm"
-                i_set.attrs["fov"] = fov
-                i_set.attrs["phase"] = resp_phase
-                i_set.attrs["num_phases"] = number_resp_phases
-                i_set.attrs["dt"] = dt
+    h5_write_indicator(comm, indicator, fov, N, resp_phase, number_resp_phases, dt, ref=False)
+    h5_write_indicator(comm, indicator_ref, fov, N, resp_phase, number_resp_phases, dt, ref=True)
 
     imaging_times = np.arange(
-        start_time + resp_phase * dt, end_time, dt * number_resp_phases
-    )
-
-    fid = None
-    if 0 == comm.rank:
-        fname = f"p0/p0_{resp_phase:05d}.h5"
-        fid = h5_create(fname)
-        spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        p0_size = tuple(N) + imaging_times.shape
-        p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
-        print("p0_size", p0_size)
-        print("p0_chunck_size", p0_chunck_size)
-        p0_set = fid.create_dataset(
-            "p0",
-            p0_size,
-            chunks=p0_chunck_size,
-            compression="lzf",
-            dtype=np.float32,
+            start_time + resp_phase * dt, end_time, dt * number_resp_phases
         )
-        p0_set.attrs["spacing"] = spacing
-        p0_set.attrs["spacing_units"] = "mm"
-        p0_set.attrs["fov"] = fov
-        p0_set.attrs["resp_phase"] = resp_phase
-        p0_set.attrs["wavelength"] = wavelength
 
-        time_set = fid.create_dataset(
-            "time", data=imaging_times.astype(np.float32), compression="lzf"
-        )
-        time_set.attrs["units"] = "s"
-
-    fid_ref = None
-    if 0 == comm.rank:
-        fname = f"ref/ref_{resp_phase:05d}.h5"
-        fid_ref = h5_create(fname)
-        spacing = (fov[:, 1] - fov[:, 0]) / np.array(N)
-        p0_size = tuple(N) + imaging_times.shape
-        p0_chunck_size = tuple([ni // 4 for ni in N]) + (1,)
-        print("p0_size", p0_size)
-        print("p0_chunck_size", p0_chunck_size)
-        p0_ref_set = fid_ref.create_dataset(
-            "p0",
-            p0_size,
-            chunks=p0_chunck_size,
-            compression="lzf",
-            dtype=np.float32,
-        )
-        p0_ref_set.attrs["spacing"] = spacing
-        p0_ref_set.attrs["spacing_units"] = "mm"
-        p0_ref_set.attrs["fov"] = fov
-        p0_ref_set.attrs["resp_phase"] = resp_phase
-        p0_ref_set.attrs["wavelength"] = wavelength
-
-        time_set = fid_ref.create_dataset(
-            "time", data=imaging_times.astype(np.float32), compression="lzf"
-        )
-        time_set.attrs["units"] = "s"
+    fid, p0_set = h5_create_p0(comm, imaging_times, fov, N, resp_phase, number_resp_phases, dt, wavelength, ref=False)
+    fid_ref, p0_ref_set = h5_create_p0(comm, imaging_times, fov, N, resp_phase, number_resp_phases, dt, wavelength, ref=True)
 
     phi_trial, phi_test = ufl.TrialFunction(Vh_phi), ufl.TestFunction(Vh_phi)
     robin = fem.Constant(mesh, PETSc.ScalarType(1.0 / (2.0 * A_robin)))
@@ -426,6 +414,7 @@ if __name__ == "__main__":
 
     # p0 projection: DG1 mass matrix, assembled once.
     p0 = fem.Function(Vh_p0, name="p0")
+    p0_ref = fem.Function(Vh_p0_ref, name="p0")
     p0_trial, p0_test = ufl.TrialFunction(Vh_p0), ufl.TestFunction(Vh_p0)
     Mp0 = fem_petsc.assemble_matrix(fem.form(ufl.inner(p0_trial, p0_test) * ufl.dx))
     Mp0.assemble()
@@ -470,7 +459,8 @@ if __name__ == "__main__":
         p0.x.scatter_forward()
 
         p0_np = resampler_p0(p0)
-        p0_ref_np = resampler_p0_ref(p0)
+        p0_ref.x.array[:] = p0.x.array[:]
+        p0_ref_np = resampler_p0_ref(p0_ref)
         toc = timer()
         tictoc = toc - tic
 
