@@ -17,7 +17,7 @@ conda activate dolfinx
 
 cd mobyx/pipeline2
 python generate_mesh_structured.py -f phantom_anatomy_0.h5 -o moby_mesh.xdmf
-mpirun -n 32 python -u run_optical_model2.py -p 0
+mpirun -n 32 python -u run_optical_model.py -p 0
 ```
 
 The scripts find the package relative to their own location, so they work from
@@ -28,7 +28,7 @@ any working directory; set `MOBYX_BASE_DIR` to override.
 ### Files that did not need porting
 
 `tissue_composition.py`, `pkModel.py`, `chromophore_decomposition.py`,
-`labels.py`, `eigendecom.py`, `plot_TAC.py`, `plot_TAC2.py` are pure
+`labels.py`, `eigendecom.py`, `plot_TAC.py` (formerly `plot_TAC2.py`) are pure
 NumPy/h5py and were copied verbatim, along with `spectra.h5` and
 `tissue_composition.csv`. They are duplicated rather than imported from `moby`
 because `moby/__init__.py` imports `dolfin`, so the legacy package cannot even

@@ -43,13 +43,13 @@ end=$((start + 9))
 date
 for P in $(seq $start $end); do
     printf -v padded_P "%04d" "$P"
-    CMD="ibrun python -u run_optical_model2.py -p $P >& logs/run_optical_model2_$padded_P.log"
+    CMD="ibrun python -u run_optical_model.py -p $P >& logs/run_optical_model_$padded_P.log"
 
     # Print the command before executing
     echo "$CMD"
 
     # Execute the command
-    ibrun python -u run_optical_model2.py -p $P >& logs/run_optical_model2_$padded_P.log
+    ibrun python -u run_optical_model.py -p $P >& logs/run_optical_model_$padded_P.log
 
     if [ $? -ne 0 ]; then
 	   echo  "Failed $P"

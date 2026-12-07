@@ -25,7 +25,7 @@ PHANTOM = os.environ.get(
 
 WAVELENGTH = 800.0  # nm
 
-#: "First frame" of the pipeline: run_optical_model2.py starts at start_time
+#: "First frame" of the pipeline: run_optical_model.py starts at start_time
 #: = -36 s, before the contrast agent bolus (AIF.T0 = 0), so the contrast-agent
 #: concentration is identically zero and this is the baseline anatomy.
 FRAME_TIME = -36.0  # s
