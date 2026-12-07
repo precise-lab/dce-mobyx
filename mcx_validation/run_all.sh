@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Full MCX vs diffusion-approximation validation.
 #
-# Runs the Monte Carlo reference once and both DA source models against it:
-# the boundary influx the pipeline uses, and an internal source deposited one
-# transport mean free path inside the tissue.
+# Runs the Monte Carlo reference once and three DA source models against it:
+# the boundary influx the pipeline uses, an internal source deposited one
+# transport mean free path inside the tissue, and the δ-Eddington model, whose
+# collimated beam is solved for with DG1.
 #
 #   ./run_all.sh [downsample] [nphoton] [mpi_ranks]
 #
@@ -44,6 +45,12 @@ echo "=============================================================="
 echo " 3b. diffusion approximation, internal source one mfp deep"
 echo "=============================================================="
 run mpirun -n "$RANKS" python run_da.py --setup "$OUT/setup" --source internal
+
+echo
+echo "=============================================================="
+echo " 3c. δ-Eddington: DG1 collimated beam + P1 diffusion"
+echo "=============================================================="
+run mpirun -n "$RANKS" python run_dEdd.py --setup "$OUT/setup"
 
 echo
 echo "=============================================================="

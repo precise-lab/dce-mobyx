@@ -183,6 +183,19 @@ def optical_properties(labels_present, so2_by_label, wavelength=WAVELENGTH,
     return out
 
 
+def dominant_medium(labels, media):
+    """The tissue occupying the most voxels, as ``(label, properties)``.
+
+    The diagnostics use it as the phantom's representative medium, so that
+    their synthetic problems carry the phantom's coefficients rather than
+    numbers typed in by hand.
+    """
+    present = [lbl for lbl in media if lbl > 0]
+    counts = np.bincount(labels.ravel(), minlength=max(present) + 1)
+    label = max(present, key=lambda lbl: counts[lbl])
+    return label, media[label]
+
+
 def water_properties(wavelength=WAVELENGTH):
     """Optical properties of the coupling medium."""
     import mobyx
@@ -442,12 +455,20 @@ def ballistic_source(labels, spacing, origin, media, water, source,
     return q, info
 
 
-def build_mesh(labels, spacing, origin, comm):
+def build_mesh(labels, spacing, origin, comm, ghosted=False):
     """Tetrahedral mesh of the mouse body, with cells tagged by tissue label.
 
     Same construction as ``mobyx/pipeline2/generate_mesh_structured.py`` (one
     isotropic box cell per voxel, split into tetrahedra, then restricted to the
     body), but kept in memory rather than round-tripped through XDMF.
+
+    ``ghosted=True`` keeps one layer of ghost cells across partition
+    boundaries.  Continuous-Galerkin forms do not need it, but any interior-facet
+    integral does -- an upwind DG flux, say -- and DOLFINx refuses to assemble
+    one over an interprocess facet without the cell on the far side.  The box
+    is created ghosted, but ``create_submesh`` only ghosts what it is handed, so
+    the ghost cells have to be passed in explicitly.  The cells, vertices and
+    ownership are the same either way: only the ghost layer differs.
     """
     import mobyx
     from dolfinx import mesh as dmesh
@@ -461,7 +482,9 @@ def build_mesh(labels, spacing, origin, comm):
     )
 
     tdim = outer.topology.dim
-    cells = np.arange(outer.topology.index_map(tdim).size_local, dtype=np.int32)
+    imap = outer.topology.index_map(tdim)
+    n_cells = imap.size_local + (imap.num_ghosts if ghosted else 0)
+    cells = np.arange(n_cells, dtype=np.int32)
     mids = dmesh.compute_midpoints(outer, tdim, cells)
 
     idx = np.floor((mids[:, :3] - lower) / spacing).astype(np.int64)

@@ -35,7 +35,9 @@ beam actually becomes diffuse.  See :func:`common.ballistic_source`; the mean
 depth achieved is measured and printed every run.
 
 Neither model changes the operator, only the right-hand side, so the difference
-between the two is purely how the light gets in.
+between the two is purely how the light gets in.  A third model, δ-Eddington,
+lives in ``run_dEdd.py`` and assembles the same operator through
+:func:`diffusion_form`.
 
 Other things worth being explicit about:
 
@@ -93,6 +95,39 @@ def piecewise_constant(V, tags, media, key):
         f.x.array[dofmap[cells, 0]] = props[key]
     f.x.scatter_forward()
     return f
+
+
+def lumped_measures(msh):
+    """Vertex-rule cell and boundary measures, i.e. mass lumping."""
+    meta = {"quadrature_rule": "vertex", "quadrature_degree": 1}
+    # The facets of an interval are points, where every rule is the vertex rule
+    # but FFCx cannot construct one by that name (only the 1D tests hit this).
+    meta_s = meta if msh.topology.dim > 1 else {}
+    return (ufl.Measure("dx", domain=msh, metadata=meta),
+            ufl.Measure("ds", domain=msh, metadata=meta_s))
+
+
+def diffusion_form(V, tags, D, mua, A):
+    """Bilinear form of the DA operator with the index-corrected Robin term.
+
+    This is the pipeline's discretisation: cell-wise constant ``D`` (so a
+    one-point rule is exact for the stiffness term), and vertex-lumped
+    absorption and Robin terms.  Every source model in this directory assembles
+    exactly this operator -- they differ only in the right-hand side -- so it is
+    defined once, here.
+    """
+    msh = V.mesh
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    dx_diff = ufl.Measure(
+        "dx", domain=msh, subdomain_data=tags, metadata={"quadrature_degree": 0}
+    )
+    dx_lump, ds_lump = lumped_measures(msh)
+    robin = fem.Constant(msh, PETSc.ScalarType(1.0 / (2.0 * A)))
+    return (
+        D * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_diff
+        + ufl.inner(mua * u, v) * dx_lump
+        + ufl.inner(robin * u, v) * ds_lump
+    )
 
 
 def grid_to_dg0(V, grid, spacing, origin):
@@ -202,28 +237,12 @@ def main(args):
                   f"{q_info['transport_mfp']:.3f} mm")
 
     # ---- weak form -------------------------------------------------------
-    u, v = ufl.TrialFunction(Vh_phi), ufl.TestFunction(Vh_phi)
-    dx_diff = ufl.Measure(
-        "dx", domain=msh, subdomain_data=tags, metadata={"quadrature_degree": 0}
-    )
-    dx_lump = ufl.Measure(
-        "dx", domain=msh,
-        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
-    )
-    ds_lump = ufl.Measure(
-        "ds", domain=msh,
-        metadata={"quadrature_rule": "vertex", "quadrature_degree": 1},
-    )
+    v = ufl.TestFunction(Vh_phi)
+    dx_lump, _ = lumped_measures(msh)
     ds = ufl.Measure("ds", domain=msh)
-
-    robin = fem.Constant(msh, PETSc.ScalarType(1.0 / (2.0 * A)))
     src_gain = fem.Constant(msh, PETSc.ScalarType(2.0 / (1.0 + r_eff)))
 
-    a = (
-        D * ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_diff
-        + ufl.inner(mua * u, v) * dx_lump
-        + ufl.inner(robin * u, v) * ds_lump
-    )
+    a = diffusion_form(Vh_phi, tags, D, mua, A)
     if args.source == "robin":
         L = src_gain * S * v * ds
     else:

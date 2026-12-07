@@ -1,17 +1,22 @@
 """Compare the diffusion approximation against the MCX Monte Carlo reference.
 
-Two DA source models are compared against the same Monte Carlo run:
+Three DA source models are compared against the same Monte Carlo run:
 
 ``robin``
     the beam enters as a diffuse influx through the surface (what the pipeline
     does);
 ``internal``
     the boundary is source-free and the beam is deposited as an isotropic
-    source about one transport mean free path inside the tissue.
+    source about one transport mean free path inside the tissue;
+``dEdd``
+    δ-Eddington: the forward peak of the phase function stays with the
+    collimated beam (computed with DG1), which feeds the diffusion equation
+    through an isotropic and a forward-dipole source.  Its fluence is diffuse
+    *plus* collimated, since MCX's fluence counts both.
 
-Both solve the identical diffusion operator on the identical mesh, so any
+All three solve the identical diffusion operator on the identical mesh, so any
 difference between them is entirely the way the light is injected.  Whichever
-of the two files exists is compared; neither is required.
+of the files exist are compared; none is individually required.
 
 All fields live on the same voxel grid in the same units (irradiance per unit
 launched power, 1/mm^2), so they can be compared directly -- no free scale
@@ -45,6 +50,7 @@ import common  # noqa: E402
 MODELS = (
     ("robin", "da_fluence.npz", "DA, Robin influx", "C3"),
     ("internal", "da_internal_fluence.npz", "DA, internal source", "C0"),
+    ("dEdd", "da_dEdd_fluence.npz", "δ-Eddington", "C2"),
 )
 
 
@@ -59,8 +65,8 @@ def load(setup):
             das[key] = dict(data=np.load(path), legend=legend, colour=colour)
     if not das:
         raise SystemExit(
-            "no DA result found; run run_da.py --source robin and/or --source "
-            "internal first"
+            "no DA result found; run run_da.py --source robin|internal and/or "
+            "run_dEdd.py first"
         )
     return labels, spacing, origin, cfg, mcx, das
 
@@ -159,6 +165,30 @@ def main(args):
         rows.append(dict(depth_mfp=lbl, depth_mm=mm,
                          models={k: res[k] for k in das}))
 
+    # ---- entry layer -----------------------------------------------------
+    # The depth bins above measure depth from *any* surface, so the first one
+    # mixes the face the beam enters through with the dark far side.  Where the
+    # collimated beam is still alive is where the source models differ most, so
+    # report it on its own.  The layer is defined by the δ-Eddington collimated
+    # field, when there is one.
+    entry = None
+    lit_src = next((m for m in das.values()
+                    if "collimated_fluence" in m["data"]), None)
+    if lit_src is not None:
+        phi_c = lit_src["data"]["collimated_fluence"].astype(np.float64)
+        lit = resolved & (phi_c > args.lit * phi_c[body].max())
+        print(f"\nentry layer     : {lit.sum():,} voxels where the collimated "
+              f"beam exceeds {args.lit:g} of its peak "
+              f"(mean depth {depth[lit].mean():.2f} mm)")
+        entry = dict(n=int(lit.sum()), threshold=args.lit,
+                     mean_depth=float(depth[lit].mean()), models={})
+        for key, m in das.items():
+            r = m["phi"][lit] / phi_mc[lit]
+            q1, med, q3 = np.percentile(r, [25, 50, 75])
+            print(f"  {key:9s} median DA/MC = {med:.3f}, IQR [{q1:.3f}, {q3:.3f}]")
+            entry["models"][key] = dict(median_ratio=float(med), q1=float(q1),
+                                        q3=float(q3))
+
     # ---- energy balance --------------------------------------------------
     # Steady state with no internal source: the power absorbed in the body is
     # exactly the net power that crossed the surface inwards.  Comparing the
@@ -188,6 +218,14 @@ def main(args):
                   f"diffuse = {a + bal:.4f} W   DA/MCX = {(a + bal)/abs_mc:.3f}")
             energy[f"ballistic_{key}"] = bal
             energy[f"ratio_with_ballistic_{key}"] = (a + bal) / abs_mc
+        # The δ-Eddington fluence already contains the collimated beam; show
+        # how the absorbed power splits between the two parts.
+        if "collimated_fluence" in m["data"]:
+            phi_c = m["data"]["collimated_fluence"].astype(np.float64)
+            a_c = float((mua_vol * phi_c)[body].sum() * dV)
+            print(f"  {'':9s}   of which {a_c:.4f} W collimated, "
+                  f"{a - a_c:.4f} W diffuse")
+            energy[f"absorbed_collimated_{key}"] = a_c
 
     print()
     summary_models = {}
@@ -208,11 +246,12 @@ def main(args):
             power_in=float(m["data"]["power_in"]),
             absorbed=energy[f"absorbed_{key}"], absorbed_ratio=energy[f"ratio_{key}"],
         )
-        if "deposition_mean_depth" in m["data"]:
-            summary_models[key]["deposition_mean_depth"] = float(
-                m["data"]["deposition_mean_depth"])
-            summary_models[key]["deposition_median_depth"] = float(
-                m["data"]["deposition_median_depth"])
+        for extra in ("deposition_mean_depth", "deposition_median_depth",
+                      "converted_power", "collimated_absorbed",
+                      "collimated_out", "diffuse_escaped",
+                      "raytrace_ray_converted", "raytrace_ratio_median"):
+            if extra in m["data"]:
+                summary_models[key][extra] = float(m["data"][extra])
 
     # ---- figures ---------------------------------------------------------
     os.makedirs(args.figdir, exist_ok=True)
@@ -236,6 +275,12 @@ def main(args):
     for m in das.values():
         ax[0].semilogy(xs[col], m["phi"][:, y_c, z_c][col], "--", lw=1.8,
                        color=m["colour"], label=m["legend"])
+        if "collimated_fluence" in m["data"]:
+            phi_c = m["data"]["collimated_fluence"][:, y_c, z_c][col]
+            keep = phi_c > 1e-6 * phi_c.max()
+            ax[0].semilogy(xs[col][keep], phi_c[keep], ":", lw=1.4,
+                           color=m["colour"],
+                           label=f"{m['legend']}, collimated part")
     ax[0].set_xlabel("x (mm)  —  beam axis")
     ax[0].set_ylabel(r"fluence  $\phi$  (mm$^{-2}$ per W)")
     ax[0].set_title(f"Along the beam axis (y={ys[y_c]:.1f} mm, z-slice {z_c})")
@@ -323,7 +368,7 @@ def main(args):
         grid=list(labels.shape), spacing=float(spacing[0]),
         musp_typical=musp_typ, transport_mfp=mfp,
         noise_floor=float(floor),
-        by_depth=rows, energy=energy, models=summary_models,
+        by_depth=rows, entry_layer=entry, energy=energy, models=summary_models,
         mcx=dict(nphoton=float(mcx["nphoton"]), scale=float(mcx["scale"]),
                  residual=float(mcx["residual"])),
     )
@@ -339,4 +384,7 @@ if __name__ == "__main__":
     ap.add_argument("--figdir", default="figures")
     ap.add_argument("--floor", type=float, default=1e-4,
                     help="MCX noise floor as a fraction of peak body fluence")
+    ap.add_argument("--lit", type=float, default=1e-3,
+                    help="entry layer: collimated fluence above this fraction "
+                         "of its peak (needs the δ-Eddington result)")
     main(ap.parse_args())

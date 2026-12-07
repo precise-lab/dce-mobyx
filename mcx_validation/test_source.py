@@ -358,12 +358,196 @@ def part5_internal_source():
           abs(info2["mean_depth"] - 1.0 / mut) * mut, 2e-2)
 
 
+def part6_collimated_dg():
+    r"""The DG1 collimated transport of the δ-Eddington model, on a slab.
+
+    The divergent slit shines on a homogeneous slab ``0 <= x <= L``.  Every ray
+    enters through the front face and the beam only diverges, so the side faces
+    are pure outflow and the field inside is known exactly: the beam in water,
+    with the water attenuation over the in-slab path swapped for the tissue's,
+
+    .. math::  \phi_c = |S|\,e^{(\mu_a^w - \mu)\,\ell}, \qquad
+               \ell = (s - s_0)\sqrt{1+u^2},
+
+    and the path-length moment is ``psi = l phi_c``.  The conservative form must
+    also close the energy budget to solver tolerance.
+    """
+    print("\n--- 6. δ-Eddington collimated transport (DG1) ---")
+    import run_dEdd
+
+    comm = MPI.COMM_WORLD
+    mu, L = 1.3, 6.0               # mu_t^* of the phantom; 7.8 decay lengths
+    beam = mobyx.SlitDivergentBeam(XS_D, D, HEIGHT, DIV, POWER, MUA)
+    s0 = 0.0 - XS_D[0]
+    # Inside the slit height in z, so the top-hat does not cut the box
+    lo, hi = np.array([0.0, XS_D[1] - 8.0, 27.0]), np.array([L, XS_D[1] + 8.0, 33.0])
+
+    errs = []
+    for h in (0.4, 0.2):
+        n = [int(round((hi[i] - lo[i]) / h)) for i in range(3)]
+        msh = dmesh.create_box(comm, [lo, hi], n,
+                               cell_type=dmesh.CellType.tetrahedron)
+        msh.topology.create_connectivity(2, 3)
+        V = fem.functionspace(msh, ("DG", 1))
+        x = ufl.SpatialCoordinate(msh)
+        beta = run_dEdd.ray_direction(beam, x)
+        S = beam(x)
+        mu_c = fem.Constant(msh, mu)
+
+        tr = run_dEdd.CollimatedTransport(V, beta, mu_c, rtol=1e-12)
+        c, its = tr.solve(inflow=S)
+        psi, _ = tr.solve(source=c)
+
+        r = x - ufl.as_vector(XS_D)
+        u = r[1] / r[0]
+        ell = (r[0] - s0) * ufl.sqrt(1.0 + u * u)
+        c_ex = ufl.dot(S, beta) * ufl.exp((MUA - mu) * ell)
+        dxh = ufl.Measure("dx", domain=msh, metadata={"quadrature_degree": 6})
+
+        def rel_l2(a, b):
+            num = run_dEdd.total(comm, (a - b) ** 2 * dxh)
+            return np.sqrt(num / run_dEdd.total(comm, b ** 2 * dxh))
+
+        e_c, e_l = rel_l2(c, c_ex), rel_l2(psi, ell * c_ex)
+        errs.append((h, e_c, e_l))
+        print(f"      h={h}: {its} GMRES its, ||e||/||phi_c|| = {e_c:.2e}, "
+              f"||e||/||psi|| = {e_l:.2e}")
+
+        p_in = run_dEdd.total(
+            comm, ufl.max_value(-ufl.dot(S, ufl.FacetNormal(msh)), 0.0)
+            * ufl.Measure("ds", domain=msh))
+        p_ext = run_dEdd.total(comm, mu_c * c * ufl.Measure(
+            "dx", domain=msh, metadata={"quadrature_degree": 2}))
+        p_out = run_dEdd.total(comm, tr.outflow(c))
+        tr.destroy()
+
+    check("DG1 collimated beam matches closed form", errs[-1][1], 5e-3)
+    check("DG1 path-length moment matches closed form", errs[-1][2], 1e-2)
+    rate = np.log2(errs[0][1] / errs[1][1])
+    check("DG1 converges at second order (rate - 2)", abs(rate - 2.0), 0.3)
+    print(f"      (observed rate {rate:.2f})")
+    check("DG1 energy balance in = extinguished + out",
+          abs(p_in - p_ext - p_out) / p_in, 1e-9)
+
+
+def part7_delta_eddington_1d():
+    r"""The whole δ-Eddington model on a 1D slab, against its closed form.
+
+    A plane wave of irradiance ``E0`` falls normally on a slab ``0 <= z <= L``
+    with the index-corrected Robin condition on both faces.  Then
+    ``phi_c = E0 exp(-mu_t^* z)`` and
+
+    .. math::
+       \phi_d = C e^{-\mu_t^* z} + B_1 e^{-\kappa z} + B_2 e^{-\kappa(L-z)},
+       \qquad
+       C = E_0\,\frac{\mu_s^* + 3D\mu_s^* g^*\mu_t^*}{\mu_a - D\mu_t^{*2}},
+       \quad \kappa^2 = \mu_a/D,
+
+    with ``B1, B2`` fixed by ``F_d . nu = phi_d / (2A)`` on each face, where
+    ``F_d = -D phi_d' + 3 D mu_s^* g^* phi_c``.  The dipole term enters both the
+    particular solution and the boundary conditions, so a sign error in it, or
+    a stray boundary source term, cannot pass.
+    """
+    print("\n--- 7. δ-Eddington diffusion, 1D slab vs closed form ---")
+    import run_da
+    import run_dEdd
+
+    comm = MPI.COMM_SELF   # 1D: serial is plenty
+    mua, musp, g, E0, L = 0.02, 0.7, 0.9, 1.0, 10.0
+    A, _ = mobyx.robin_coefficient(1.37, 1.33)
+    mus_s, mut_s, mus_gs = run_dEdd.delta_eddington(mua, musp, g)
+    Dc = 1.0 / (3.0 * (mua + musp))
+
+    kap = np.sqrt(mua / Dc)
+    C = E0 * (mus_s + 3 * Dc * mus_gs * mut_s) / (mua - Dc * mut_s**2)
+    Q0, QL = 3 * Dc * mus_gs * E0, 3 * Dc * mus_gs * E0 * np.exp(-mut_s * L)
+    rr, e = 1.0 / (2.0 * A), np.exp(-kap * L)
+    eL = np.exp(-mut_s * L)
+    M = np.array([[-Dc * kap - rr, (Dc * kap - rr) * e],
+                  [(Dc * kap - rr) * e, -Dc * kap - rr]])
+    rhs = np.array([Dc * mut_s * C + Q0 + C * rr,
+                    -(Dc * mut_s * C * eL + QL - C * eL * rr)])
+    B1, B2 = np.linalg.solve(M, rhs)
+
+    def exact(z):
+        return C * np.exp(-mut_s * z) + B1 * np.exp(-kap * z) \
+            + B2 * np.exp(-kap * (L - z))
+
+    from dolfinx.fem import petsc as fem_petsc
+
+    def solve(n_cells):
+        msh = dmesh.create_interval(comm, n_cells, [0.0, L])
+        msh.topology.create_connectivity(0, 1)
+        ncell = msh.topology.index_map(1).size_local
+        tags = dmesh.meshtags(msh, 1, np.arange(ncell, dtype=np.int32),
+                              np.ones(ncell, dtype=np.int32))
+        media = {1: dict(mua=mua, musp=musp, g=g)}
+        V0 = fem.functionspace(msh, ("DG", 0))
+        Vc = fem.functionspace(msh, ("DG", 1))
+        V = fem.functionspace(msh, ("Lagrange", 1))
+        f_mua = run_da.piecewise_constant(V0, tags, media, "mua")
+        f_musp = run_da.piecewise_constant(V0, tags, media, "musp")
+        f_g = run_da.piecewise_constant(V0, tags, media, "g")
+        Df = 1.0 / (3.0 * (f_mua + f_musp))
+        ms, mt, mg = run_dEdd.delta_eddington(f_mua, f_musp, f_g)
+
+        beta = ufl.as_vector([1.0])
+        tr = run_dEdd.CollimatedTransport(Vc, beta, mt, rtol=1e-13)
+        c, _ = tr.solve(inflow=E0 * beta)
+        tr.destroy()
+
+        Amat = fem_petsc.assemble_matrix(
+            fem.form(run_da.diffusion_form(V, tags, Df, f_mua, A)))
+        Amat.assemble()
+        b = fem_petsc.assemble_vector(
+            fem.form(run_dEdd.diffuse_rhs(V, c, beta, Df, ms, mg)))
+        phi = fem.Function(V)
+        ksp = mobyx.KrylovSolver(comm, "preonly", "lu")
+        ksp.set_operator(Amat)
+        ksp.solve(phi.x.petsc_vec, b)
+        return dict(msh=msh, V=V, Vc=Vc, c=c, ms=ms, phi=phi, ksp=ksp,
+                    z=V.tabulate_dof_coordinates()[:, 0])
+
+    def max_rel(sol):
+        want = exact(sol["z"])
+        return float(np.abs(sol["phi"].x.array - want).max() / np.abs(want).max())
+
+    fine = solve(4000)
+    check("δ-Eddington phi_d matches the 1D closed form", max_rel(fine), 1e-4)
+    zc = fine["Vc"].tabulate_dof_coordinates()[:, 0]
+    check("collimated part is E0 exp(-mu_t^* z)",
+          float(np.abs(fine["c"].x.array - E0 * np.exp(-mut_s * zc)).max() / E0),
+          1e-5)
+    # At the phantom's 0.3 mm the beam decays over 2.6 cells; the answer must
+    # still hold, or the phantom run would be resolution-limited.
+    coarse = solve(int(round(L / 0.3)))
+    check("...and still does at the phantom's 0.3 mm", max_rel(coarse), 1e-3)
+    coarse["ksp"].destroy()
+    msh, V, c, ms, phi, ksp, z = (fine[k] for k in
+                                   ("msh", "V", "c", "ms", "phi", "ksp", "z"))
+
+    # Sign of the dipole term: dropping it must make the answer clearly wrong,
+    # and wrong in the right direction -- less light deep down.
+    b0 = fem_petsc.assemble_vector(fem.form(
+        ms * c * ufl.TestFunction(V)
+        * ufl.Measure("dx", domain=msh, metadata={"quadrature_degree": 2})))
+    phi0 = fem.Function(V)
+    ksp.solve(phi0.x.petsc_vec, b0)
+    deep = z > 0.5 * L
+    ratio = float(np.median(phi0.x.array[deep] / phi.x.array[deep]))
+    print(f"      (without the dipole term phi_d deep down is x{ratio:.3f})")
+    check("dipole term pushes light deeper", max(ratio - 0.95, 0.0), 0.0)
+    ksp.destroy()
+
+
 if __name__ == "__main__":
     part1_ufl()
     part2_mcx()
     part3_divergent()
     part4_mcx_slit()
     part5_internal_source()
+    part6_collimated_dg()
+    part7_delta_eddington_1d()
     print()
     if _failures:
         print(f"{len(_failures)} FAILED: {_failures}")
