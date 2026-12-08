@@ -67,10 +67,14 @@ import os
 import sys
 from timeit import default_timer as timer
 
+import basix.ufl
 import h5py
 import numpy as np
 import ufl
+from dolfinx import cpp as _cpp
 from dolfinx import fem
+from dolfinx import mesh as dolfinx_mesh
+from dolfinx.mesh import GhostMode
 from dolfinx.fem import petsc as fem_petsc
 from dolfinx.io import XDMFFile
 from mpi4py import MPI
@@ -109,9 +113,45 @@ def h5_create(fname):
     os.makedirs(os.path.dirname(fname) or ".", exist_ok=True)
     return h5py.File(fname, "w")
 
-def read_mesh_labels(comm, fname):
+def read_mesh_labels(comm, fname, partitioning=None):
+    """Read the mesh and its cell labels from ``fname``.
+
+    ``partitioning`` is the per-rank cell destination list returned by an
+    earlier call on the same file and communicator, as ``(dest, offsets)``.
+    When it is ``None``, the mesh is distributed with the dolfinx default
+    partitioner and the partitioning it computed is returned; otherwise that
+    partitioning is applied again, so both meshes have the same parallel
+    layout.  Either way, the partitioning is returned as the fourth value.
+    """
+    if partitioning is None:
+        default_partitioner = _cpp.mesh.create_cell_partitioner(GhostMode.shared_facet)
+        captured = []
+
+        def partitioner(*args):
+            dest = default_partitioner(*args)
+            captured.append((np.array(dest.array, copy=True), np.array(dest.offsets, copy=True)))
+            return dest
+    else:
+        dest_data, dest_offsets = partitioning
+
+        def partitioner(*args):
+            return _cpp.graph.AdjacencyList_int32(dest_data, dest_offsets)
+
     with XDMFFile(comm, fname, "r") as fid:
-        mesh = fid.read_mesh(name="mesh")
+        # Same steps as XDMFFile.read_mesh (Lagrange geometry), which takes
+        # no partitioner argument.
+        cell_shape, cell_degree = fid.read_cell_type(name="mesh")
+        cells = fid.read_topology_data(name="mesh")
+        x = fid.read_geometry_data(name="mesh")
+        coord_el = basix.ufl.element(
+            "Lagrange",
+            cell_shape.name,
+            cell_degree,
+            basix.LagrangeVariant.unset,
+            shape=(x.shape[1],),
+        )
+        mesh = dolfinx_mesh.create_mesh(comm, cells, coord_el, x, partitioner=partitioner)
+        mesh.name = "mesh"
         geo_dim = mesh.geometry.dim
         mesh.topology.create_connectivity(geo_dim, geo_dim)
         c_labels = fid.read_meshtags(mesh, name="c_labels")
@@ -121,7 +161,40 @@ def read_mesh_labels(comm, fname):
 
     dx_labels = ufl.Measure("dx", domain=mesh, subdomain_data=c_labels)
 
-    return mesh, c_labels, dx_labels
+    if partitioning is None:
+        # The partitioner is not called in serial: every cell stays on rank 0.
+        if captured:
+            partitioning = captured[0]
+        else:
+            num_cells = cells.shape[0]
+            partitioning = (
+                np.zeros(num_cells, dtype=np.int32),
+                np.arange(num_cells + 1, dtype=np.int32),
+            )
+
+    return mesh, c_labels, dx_labels, partitioning
+
+
+def check_same_local_ordering(comm, mesh, mesh_ref):
+    """Raise if ``mesh`` and ``mesh_ref`` differ in local cell or node order.
+
+    Copying ``x.array`` between DG functions on the two meshes is only valid
+    when each rank owns the same cells, in the same local order.
+    """
+    tdim = mesh.topology.dim
+    same = (
+        mesh.topology.index_map(tdim).size_local == mesh_ref.topology.index_map(tdim).size_local
+        and mesh.topology.index_map(tdim).num_ghosts == mesh_ref.topology.index_map(tdim).num_ghosts
+        and np.array_equal(mesh.topology.original_cell_index, mesh_ref.topology.original_cell_index)
+        and np.array_equal(mesh.geometry.input_global_indices, mesh_ref.geometry.input_global_indices)
+        and np.array_equal(mesh.geometry.x, mesh_ref.geometry.x)
+    )
+    all_same = comm.allreduce(bool(same), op=MPI.LAND)
+    if not all_same:
+        raise RuntimeError(
+            "mesh and mesh_ref have different local ordering on at least one rank "
+            f"(rank {comm.rank}: {'same' if same else 'different'})"
+        )
 
 def h5_write_displacement_field(comm, disp, fov, N, resp_phase, number_resp_phases, dt):
     # Resampled on the reference (undeformed) mesh, i.e. before it is moved:
@@ -264,8 +337,10 @@ if __name__ == "__main__":
     chromophoresDec = mobyx.ChromophoreDecomposition.fromFile(verbose=(0 == comm.rank))
     chromophoresDec.setThBConcentration(tissueComposition.c_thb_b)
 
-    mesh, c_labels, dx_labels = read_mesh_labels(comm, args.mesh)
-    mesh_ref, c_labels_ref, dx_labels_ref = read_mesh_labels(comm, args.mesh)
+    mesh, c_labels, dx_labels, partitioning = read_mesh_labels(comm, args.mesh)
+    mesh_ref, c_labels_ref, dx_labels_ref, _ = read_mesh_labels(comm, args.mesh, partitioning)
+    # Before the mesh is moved, so the coordinates must still match.
+    check_same_local_ordering(comm, mesh, mesh_ref)
 
     mover = mobyx.MeshMover(mesh, args.disp, verbose=True)
     dt = mover.dt
@@ -375,6 +450,7 @@ if __name__ == "__main__":
         indicator[key] = femPhantom.computeIndicatorFunction(key)
         indicator_ref[key] = fem.Function(Vh_m_ref)
         indicator_ref[key].x.array[:] = indicator[key].x.array
+        indicator_ref[key].x.scatter_forward()
 
     h5_write_indicator(comm, indicator, fov, N, resp_phase, number_resp_phases, dt, ref=False)
     h5_write_indicator(comm, indicator_ref, fov, N, resp_phase, number_resp_phases, dt, ref=True)
@@ -460,6 +536,7 @@ if __name__ == "__main__":
 
         p0_np = resampler_p0(p0)
         p0_ref.x.array[:] = p0.x.array[:]
+        p0_ref.x.scatter_forward()
         p0_ref_np = resampler_p0_ref(p0_ref)
         toc = timer()
         tictoc = toc - tic
