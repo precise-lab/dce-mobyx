@@ -1,7 +1,7 @@
 # mobyx — FEniCSx port of `moby` and `pipeline2`
 
 `mobyx` is a port of the [`moby`](../moby) package and the [`pipeline2`](../pipeline2)
-scripts from **FEniCS 2019.1 + hIPPYlib** to **FEniCSx (DOLFINx) 0.10 + hIPPYlibX**.
+scripts from **FEniCS 2019.1 + hIPPYlib** to **FEniCSx (DOLFINx) 0.10**. It does not depend on hIPPYlib or hIPPYlibX.
 
 ```
 mobyx/
@@ -288,5 +288,22 @@ The pipeline scripts additionally reproduce serial results under MPI to
 ## Environment
 
 Built and tested against the `dolfinx` conda environment:
-dolfinx 0.10.0, hippylibX 0.1.0, PETSc 3.25, mpich, h5py (MPI build),
+dolfinx 0.10.0, PETSc 3.25, mpich, h5py (MPI build),
 Python 3.12. `pyvista` is installed for the plotting scripts.
+
+Third-party packages
+
+Package	| Version in dolfinx env |	Used in
+| --- | ---| ---|
+numpy	| 2.5.5	| nearly everything
+h5py	| 3.16.0	| chromophore_decomposition, meshMover, eigendecom, both generate_mesh scripts, plot_TAC, run_optical_model
+dolfinx	| 0.10.0	| cartesianGridResampler, femPhantom, meshMover, numpy2fem, both generate_mesh scripts, run_optical_model
+mpi4py	| 4.1.2	| cartesianGridResampler, femPhantom, meshMover, both generate_mesh scripts, run_optical_model
+ufl	| 2025.2.1 |	femPhantom, meshMover, source, generate_mesh_unstructured, run_optical_model
+petsc4py |	3.25.6	| femPhantom, meshMover, petsc_utils, run_optical_model
+scipy	| 1.18.1 | 	meshMover, both generate_mesh scripts, plot_TAC
+matplotlib	| 3.11.2	| eigendecom, plot_TAC
+basix	| 0.10.0	| generate_mesh_unstructured
+gmsh |	4.15.2	| generate_mesh_unstructured
+scikit-image (skimage)	| 0.26.0	|generate_mesh_unstructured
+cupy	| not installed	| eigendecom
