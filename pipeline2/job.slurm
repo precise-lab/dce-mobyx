@@ -1,30 +1,18 @@
 #!/bin/bash
 #SBATCH -J mobyx          # Job name
-#SBATCH -o mobyx.%j.out        # Output file (%j = job ID)
-#SBATCH -t 05:00:00              # Wall time (1 hour)
-#SBATCH -N 2                     # Number of nodes
-#SBATCH -n 128                     # Total tasks (4 per node)
-#SBATCH -p gg                    # GPU partition (modify as needed)
-#SBATCH -A ASC25089          # Project allocation
+#SBATCH -o mobyx.%j.out   # Output file (%j = job ID)
+#SBATCH -t 05:00:00       # Wall time (5 hour)
+#SBATCH -N 1              # Number of nodes
+#SBATCH -n 72            # Total tasks (72 per node)
+#SBATCH -p gg             # GPU partition (modify as needed)
+#SBATCH -A ASC25089       # Project allocation
 
-# The legacy job sourced a venv ($WORK/fenics-env).  mobyx needs FEniCSx, so
-# activate the dolfinx conda environment instead.  Override MOBYX_CONDA_ENV if
-# yours is named differently.
-source "${CONDA_ROOT:-$WORK/miniforge3}/etc/profile.d/conda.sh"
-conda activate "${MOBYX_CONDA_ENV:-dolfinx}"
+
+source /work/03453/villa13/vista/fenicsx-env/bin/activate
 
 which python
 python -c "import dolfinx; print('dolfinx', dolfinx.__version__)"
 
-# Create directory if it does not exist
-if [ ! -d p0 ]; then
-    mkdir -p p0
-fi
-
-# Create directory if it does not exist
-if [ ! -d indicator ]; then
-    mkdir -p indicator
-fi
 
 # Create directory if it does not exist
 if [ ! -d logs ]; then
