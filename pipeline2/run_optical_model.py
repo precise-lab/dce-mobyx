@@ -124,7 +124,7 @@ def read_mesh_labels(comm, fname, partitioning=None):
     layout.  Either way, the partitioning is returned as the fourth value.
     """
     if partitioning is None:
-        default_partitioner = _cpp.mesh.create_cell_partitioner(GhostMode.shared_facet)
+        default_partitioner = _cpp.mesh.create_cell_partitioner(GhostMode.shared_facet, 2)
         captured = []
 
         def partitioner(*args):
