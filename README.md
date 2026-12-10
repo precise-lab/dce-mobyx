@@ -202,5 +202,19 @@ The `cuda13` extra also installs `cupy-cuda13x` and `pylops`. Releases before
 
 ## References
 
-Background on the phantom, and the publications to cite, are in the
-[dce-moby4d README](https://github.com/precise-lab/dce-moby4d).
+## References
+
+If you use this software please cite
+
+1. Cam, R.M., Huang, H.K., Lozenski, L., Park, S., Segars, W.P., Anastasio, M.A. and Villa, U., 2026. Toward Realistic Numerical Mouse Phantoms to Enable Virtual Imaging-based Assessment of Preclinical Multispectral Dynamic Contrast-Enhanced Photoacoustic Computed Tomography. arXiv preprint [arXiv:2611.35234](https://arxiv.org/abs/2611.35234v1).
+
+2. Lozenski, L., Cam, R. M., Pagel, M. D., Anastasio, M. A., Villa, U., “ProxNF: Neural Field Proximal Training for High-Resolution 4D Dynamic Image Reconstruction”. In: Transactions on Computational Imaging 10 (2024), pp. 1368–1383. doi: [10.1109/TCI.2024.3458397](https://doi.org/10.1109/TCI.2024.3458397)
+
+3. Shah, J., Lozenski, L., Anastasio, M., Pagel, M., Villa, U., “A low-rank-based image reconstruction method for dynamic contrast-enhanced multispectral optoacoustic tomography (DCE-MSOT)”. In: Medical Imaging 2025: Ultrasonic Imaging and Tomography. Ed. by Christian Boehm and Mohammad Mehrmohammadi. Vol. 13412. International Society for Optics and Photonics. SPIE, 2025, p. 134120I. doi: [10.1117/12.3047128](https://doi.org/10.1117/12.3047128)
+
+
+
+
+
+## Acknowledgement
+This work is funded in part by the US National Institutes of Health (NIH) under award R01EB034261. 
