@@ -24,8 +24,7 @@ rank 0 and its GPU, while the other ranks wait.  CuPy needs the CUDA libraries::
     conda activate dolfinx
     mpirun -n 32 python -u acoustic-inversion.py --time-frame 0
 
-caSRT is imported from ``$CASRT_DIR`` (default
-``/workspace/uvilla/SRT_cylindrical_aperture``).
+CuPy, PyLops, and caSRT are imported on rank 0 only, when the acoustic part starts.
 
 Time frames
 -----------
@@ -72,7 +71,6 @@ scale, and of ``|p0_true - p0_recon|`` on its own.
 """
 
 import argparse
-import importlib
 import inspect
 import os
 import sys
@@ -94,8 +92,6 @@ import mobyx  # noqa: E402
 if _HERE not in sys.path:
     sys.path.append(_HERE)
 from run_optical_model import N_TISSUE, N_WATER, get_boundingbox, read_mesh_labels  # noqa: E402
-
-CASRT_DIR = os.environ.get("CASRT_DIR", "/workspace/uvilla/SRT_cylindrical_aperture")
 
 #: Power iterations for ||H||_2.  The estimate is converged to 4 digits after
 #: 10 on the default aperture.
@@ -333,11 +329,9 @@ def acoustic_inversion(p0_grid, fov, N, args):
     the returned reconstruction.  Also returns the number of LSQR iterations
     run, which is below ``--niter`` if LSQR met its tolerance.  Rank 0 only.
     """
+    import caSRT as casrt
     import cupy as cp
     import pylops
-
-    sys.path.append(CASRT_DIR)
-    casrt = importlib.import_module("caSRT")
 
     pact = build_pact_operator(casrt, fov, N, args)
     dtype = pact.dtype

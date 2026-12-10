@@ -2,7 +2,7 @@
 
 `mobyx` simulates dynamic contrast-enhanced (DCE) multispectral photoacoustic
 computed tomography (PACT) data from a 4D digital mouse. The anatomy and
-respiratory motion come from the MOBY phantom, with a spherical tumour (and a
+respiratory motion come from the MOBY phantom, with a spiculated tumour (and a
 necrotic core) added. Light transport is modelled with the diffusion
 approximation and solved by the finite element method in
 [DOLFINx](https://github.com/FEniCS/dolfinx).
@@ -144,11 +144,11 @@ Then `python plot_TAC.py` plots time-activity curves from them.
 **Acoustic inversion**
 
 This needs a CUDA GPU, CuPy, PyLops and
-[caSRT](https://github.com/precise-lab/SRT_cylindrical_aperture).
+[caSRT](https://github.com/precise-lab/SRT_cylindrical_aperture). See
+[Dependencies](#dependencies) for how to install caSRT.
 
 ```bash
 module load cuda/13.4
-export CASRT_DIR=/path/to/SRT_cylindrical_aperture
 mpirun -n 32 python -u acoustic-inversion.py --time-frame 0
 ```
 
@@ -184,12 +184,21 @@ The code was tested with the `dolfinx` conda environment (Python 3.12).
 | scikit-image | 0.26.0 | `generate_mesh_unstructured` |
 | cupy (`cupy-cuda13x`) | 14.2.0 | `acoustic-inversion`, `eigendecom` |
 | pylops | 2.9.0 | `acoustic-inversion` |
-| caSRT | from `$CASRT_DIR` | `acoustic-inversion` |
+| caSRT | 0.2.0 (git tag, commit [`8ddacb9`](https://github.com/precise-lab/SRT_cylindrical_aperture/commit/8ddacb974ed768f4ce307b69ec57de249f69a436)) | `acoustic-inversion` |
 | pmcx | 0.8.1 | `mcx_validation/run_mcx.py`, `test_source.py` |
 
 The package itself needs only the packages in the first six rows. CuPy needs
 the CUDA libraries at run time, which is why `module load cuda/13.4` comes
 first.
+
+caSRT is installed from GitHub, at the tested release:
+
+```bash
+pip install "caSRT[cuda13] @ git+https://github.com/precise-lab/SRT_cylindrical_aperture.git@0.2.0"
+```
+
+The `cuda13` extra also installs `cupy-cuda13x` and `pylops`. Releases before
+0.2.0 do not have `PACTOperator`.
 
 ## References
 
