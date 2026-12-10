@@ -18,7 +18,7 @@ Mass lumping
     ignores the obsolete ``representation`` key, and UFL still maps the
     ``scheme=`` keyword onto ``quadrature_rule``, so the legacy spelling also
     works.)  The resulting matrix is verified diagonal, and equal to the legacy
-    assembly, in ``tests/``.
+    assembly, in ``tests_port/``.
 
 Beam model
     The legacy ``SlitBeam`` modelled a diverging line source with a
