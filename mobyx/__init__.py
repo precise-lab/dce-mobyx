@@ -10,7 +10,7 @@ the pieces that have no DOLFINx counterpart reimplemented:
 * ``hippylib.PETScKrylovSolver`` is now a thin ``petsc4py`` wrapper -- see
   :mod:`mobyx.petsc_utils`.
 
-See ``mobyx/README.md`` for the behavioural differences worth knowing about
+See ``PORT_NOTES.md`` for the behavioural differences worth knowing about
 before comparing output against the legacy pipeline.
 """
 
