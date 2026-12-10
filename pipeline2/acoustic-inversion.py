@@ -5,14 +5,15 @@ For a single imaging time this script
 1. solves the diffusion-approximation optical model on the mesh, as
    ``run_optical_model.py`` does, to obtain the initial pressure ``p0``.  The
    mesh is *not* moved: there is no respiratory motion here;
-2. resamples ``p0`` on the Cartesian grid ``--fov`` / ``--grid`` with
-   :class:`mobyx.CartesianGridResampler`;
+2. resamples ``p0`` with :class:`mobyx.CartesianGridResampler` on a Cartesian
+   grid of voxel size ``--voxel-size`` covering the mesh bounding box;
 3. simulates photoacoustic (PACT) data for a cylindrical aperture with the
    ``PACTOperator`` of caSRT (``SRT_cylindrical_aperture``), on the GPU;
 4. adds i.i.d. Gaussian noise;
 5. reconstructs ``p0`` with LSQR and a small Tikhonov damping;
 6. interpolates the reconstruction back onto the mesh and writes it to XDMF
-   for ParaView.
+   for ParaView, and plots maximum intensity projections of the true and
+   reconstructed ``p0`` and of the error.
 
 Running
 -------
@@ -36,14 +37,19 @@ respiratory phase ``j mod n_phases``.
 
 Geometry
 --------
+The grid (the FOV) is the bounding box of the mesh, made square in x-y -- caSRT
+requires it -- by extending the shorter side about its centre, then padded by
+one voxel on every side and rounded up to whole voxels.  The padding puts every
+mesh vertex within the voxel centres, so the trilinear interpolation back onto
+the mesh never clips.  caSRT also needs square pixels: ``HX == HY``.
+
 caSRT does not put its origin at the FOV centre: it places voxel ``(i, j, k)``
 at ``((i + 1 - Nx//2) h, (j + 1 - Ny//2) h, (k + 1 - Nz/2) h)``.  In the
 physical coordinates of the grid, where that voxel's centre is
 ``fov_min + (index + 1/2) h``, the origin is half a voxel below the FOV centre
 (a whole voxel in x and y when the count is odd).  The cylinder axis passes
 through it; the transducer heights are shifted so that the aperture is
-centred on the FOV in z.  Both positions are printed.  caSRT needs a square
-FOV in x-y with ``Nx == Ny``.
+centred on the FOV in z.  Both positions are printed.
 
 Regularization
 --------------
@@ -58,8 +64,11 @@ Output
 ``--output`` (default ``pact/p0_recon_<frame>.xdmf``) holds the mesh and two P1
 fields: ``p0_recon``, the reconstruction, and ``p0_true``, the gridded ``p0``
 that generated the data, interpolated onto the mesh in the same way.  Their
-difference is therefore the reconstruction error alone.  Both are zero where
-the mesh extends beyond the FOV.
+difference is therefore the reconstruction error alone.
+
+Next to it, ``<output>_mip.png`` shows the maximum intensity projections of
+the gridded true and reconstructed ``p0`` along x, y and z, on one shared color
+scale, and of ``|p0_true - p0_recon|`` on its own.
 """
 
 import argparse
@@ -321,7 +330,8 @@ def acoustic_inversion(p0_grid, fov, N, args):
     """Simulate noisy PACT data from ``p0_grid`` and reconstruct it with LSQR.
 
     ``p0_grid`` has the ``(Nx, Ny, Nz)`` layout of the resampler, and so has
-    the returned reconstruction.  Rank 0 only.
+    the returned reconstruction.  Also returns the number of LSQR iterations
+    run, which is below ``--niter`` if LSQR met its tolerance.  Rank 0 only.
     """
     import cupy as cp
     import pylops
@@ -395,43 +405,137 @@ def acoustic_inversion(p0_grid, fov, N, args):
     )
 
     recon = cp.asnumpy(x.reshape(pact.im_shape)).transpose(2, 1, 0)
-    return np.ascontiguousarray(recon, dtype=np.float32)
+    return np.ascontiguousarray(recon, dtype=np.float32), len(history) - 1
 
 
 # ----------------------------------------------------------------------------
-def check_arguments(parser, args, fov, N):
-    """Reject inputs caSRT cannot handle, before the optical solve."""
+# Figures (rank 0)
+# ----------------------------------------------------------------------------
+def plot_mips(fname, p0_true_grid, p0_recon_grid, fov, title, subtitle):
+    """Maximum intensity projections along x, y and z.
+
+    Rows: true ``p0``, reconstructed ``p0`` -- both on one color scale -- and
+    ``|true - reconstructed|`` on its own scale.  Volumes are ``(Nx, Ny, Nz)``.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    error_grid = np.abs(p0_true_grid - p0_recon_grid)
+    rows = [
+        ("p0 true", p0_true_grid),
+        ("p0 reconstructed", p0_recon_grid),
+        ("|p0 true - p0 reconstructed|", error_grid),
+    ]
+    names = "xyz"
+    # (projection axis, horizontal axis, vertical axis).  The two remaining
+    # axes are in increasing order, so the MIP is indexed [horizontal, vertical].
+    views = [(2, 0, 1), (1, 0, 2), (0, 1, 2)]
+    mips = [[grid.max(axis=v[0]).T for v in views] for _, grid in rows]
+
+    # One shared scale for true and reconstructed p0.  Negative values of the
+    # reconstruction, if any reach a MIP, are clipped and flagged on the bar.
+    p0_max = max(float(m.max()) for m in mips[0] + mips[1])
+    p0_min = min(float(m.min()) for m in mips[0] + mips[1])
+    err_max = max(float(m.max()) for m in mips[2])
+    norms = [
+        matplotlib.colors.Normalize(0.0, p0_max),
+        matplotlib.colors.Normalize(0.0, p0_max),
+        matplotlib.colors.Normalize(0.0, err_max),
+    ]
+    cmaps = ["Blues", "Blues", "Oranges"]
+
     L = fov[:, 1] - fov[:, 0]
-    h = L / N
-    if np.any(N < 1) or np.any(L <= 0):
-        parser.error("--fov must have xmax > xmin etc. and --grid positive counts")
-    if N[0] != N[1] or not np.isclose(L[0], L[1]):
-        parser.error(
-            f"caSRT needs a square FOV in x-y with NX == NY; got "
-            f"{L[0]} x {L[1]} mm with {N[0]} x {N[1]} voxels"
-        )
-    if args.aperture_radius <= L[0] / np.sqrt(2.0):
-        parser.error(
-            f"--aperture-radius {args.aperture_radius} must exceed the half "
-            f"diagonal of the FOV, {L[0] / np.sqrt(2.0):.3f} mm"
-        )
+    fig, axes = plt.subplots(
+        3, 3, figsize=(12, 12), layout="constrained",
+        gridspec_kw={"width_ratios": [L[v[1]] for v in views]},
+    )
+    images = []
+    for r, (label, _) in enumerate(rows):
+        for c, (proj, hor, ver) in enumerate(views):
+            ax = axes[r, c]
+            im = ax.imshow(
+                mips[r][c], origin="lower", cmap=cmaps[r], norm=norms[r],
+                extent=[fov[hor, 0], fov[hor, 1], fov[ver, 0], fov[ver, 1]],
+                interpolation="nearest",
+            )
+            ax.set_title(f"{label}, MIP along {names[proj]}", fontsize=10)
+            ax.set_xlabel(f"{names[hor]} (mm)")
+            ax.set_ylabel(f"{names[ver]} (mm)")
+        images.append(im)
+
+    fig.colorbar(
+        images[0], ax=axes[0:2, :], shrink=0.6, label="p0 (shared scale)",
+        extend="min" if p0_min < 0.0 else "neither",
+    )
+    fig.colorbar(images[2], ax=axes[2, :], shrink=0.9, label="|p0 true - p0 reconstructed|")
+    fig.suptitle(f"{title}\n{subtitle}", fontsize=11)
+    fig.savefig(fname, dpi=150)
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------------
+# Inputs and grid
+# ----------------------------------------------------------------------------
+def fail(parser, comm, message):
+    """Report an input error once, from rank 0, and exit on every rank."""
+    if comm.rank == 0:
+        parser.error(message)  # exits with status 2
+    sys.exit(2)
+
+
+def check_arguments(parser, args, comm):
+    """Reject inputs caSRT cannot handle, before reading the mesh."""
+    voxel_size = np.asarray(args.voxel_size)
+    if np.any(voxel_size <= 0):
+        fail(parser, comm, "--voxel-size must be positive")
+    if not np.isclose(voxel_size[0], voxel_size[1]):
+        fail(parser, comm, f"caSRT needs square pixels in x-y, HX == HY; got {voxel_size[:2]}")
     if args.aperture_height is not None and args.aperture_height < 0:
-        parser.error("--aperture-height must be non-negative")
+        fail(parser, comm, "--aperture-height must be non-negative")
     if args.num_views < 1 or args.num_transducers < 1:
-        parser.error("--num-views and --num-transducers must be positive")
+        fail(parser, comm, "--num-views and --num-transducers must be positive")
     if args.dr <= 0 or args.sound_speed <= 0 or args.dt <= 0:
-        parser.error("--dr, --sound-speed and --dt must be positive")
+        fail(parser, comm, "--dr, --sound-speed and --dt must be positive")
     if args.noise_level < 0 or args.tikhonov < 0:
-        parser.error("--noise-level and --tikhonov must be non-negative")
+        fail(parser, comm, "--noise-level and --tikhonov must be non-negative")
     if args.niter < 1:
-        parser.error("--niter must be positive")
+        fail(parser, comm, "--niter must be positive")
     if args.time_frame < 0:
-        parser.error("--time-frame must be non-negative")
-    if not np.isclose(h[0], h[2]) and MPI.COMM_WORLD.rank == 0:
-        print(
-            f"Warning: anisotropic voxels ({h[0]} mm in x-y, {h[2]} mm in z); "
-            "caSRT is documented for isotropic voxels",
-            flush=True,
+        fail(parser, comm, "--time-frame must be non-negative")
+    if not np.isclose(voxel_size[0], voxel_size[2]):
+        print0(
+            comm,
+            f"Warning: anisotropic voxels ({voxel_size[0]} mm in x-y, "
+            f"{voxel_size[2]} mm in z); caSRT is documented for isotropic voxels",
+        )
+
+
+def grid_from_bounding_box(b_box, voxel_size):
+    """FOV and voxel counts of the grid covering ``b_box`` (see "Geometry").
+
+    Returns ``fov`` as ``[[xmin, xmax], ...]`` and ``N`` as ``[Nx, Ny, Nz]``.
+    """
+    h = np.asarray(voxel_size, dtype=float)
+    extent = b_box[:, 1] - b_box[:, 0]
+    extent[:2] = extent[:2].max()
+    # Whole voxels covering the extent (with slack for round-off in exact
+    # multiples), plus one voxel of padding on each side.
+    N = np.ceil(extent / h - 1e-9).astype(np.int64) + 2
+    center = 0.5 * (b_box[:, 0] + b_box[:, 1])
+    fov = np.stack([center - 0.5 * N * h, center + 0.5 * N * h], axis=1)
+    return fov, N
+
+
+def check_grid(parser, args, comm, fov):
+    """The aperture must enclose the FOV: caSRT's radii start at R - L/sqrt(2)."""
+    half_diagonal = (fov[0, 1] - fov[0, 0]) / np.sqrt(2.0)
+    if args.aperture_radius <= half_diagonal:
+        fail(
+            parser, comm,
+            f"--aperture-radius {args.aperture_radius} must exceed the half "
+            f"diagonal of the FOV in x-y, {half_diagonal:.3f} mm",
         )
 
 
@@ -444,17 +548,10 @@ if __name__ == "__main__":
     parser.add_argument("-w", "--wavelength", default=800, type=float, help="nm (default: %(default)s)")
     parser.add_argument("-m", "--mesh", default="moby_mesh.xdmf", help="mesh with c_labels (default: %(default)s)")
     parser.add_argument(
-        "--fov",
-        type=float,
-        nargs=6,
-        default=[0.0, 37.2, 0.0, 37.2, 26.25, 56.25],
-        metavar=("XMIN", "XMAX", "YMIN", "YMAX", "ZMIN", "ZMAX"),
-        help="grid extent, mm (default: %(default)s)",
-    )
-    parser.add_argument(
-        "-N", "--grid", type=int, nargs=3, default=[248, 248, 200],
-        metavar=("NX", "NY", "NZ"),
-        help="voxels (default: %(default)s)",
+        "--voxel-size", type=float, nargs=3, default=[0.15, 0.15, 0.15],
+        metavar=("HX", "HY", "HZ"),
+        help="voxel size of the grid, mm, with HX == HY; the grid covers the "
+             "mesh bounding box (default: %(default)s)",
     )
     parser.add_argument(
         "--slit-divergence", type=float, default=7.5, metavar="DEG",
@@ -477,13 +574,14 @@ if __name__ == "__main__":
     # Aperture.
     aperture = parser.add_argument_group("cylindrical aperture")
     aperture.add_argument(
-        "--aperture-radius", type=float, default=20.0, metavar="MM",
+        "--aperture-radius", type=float, default=30.0, metavar="MM",
         help="radius of the cylinder (default: %(default)s)",
     )
     aperture.add_argument(
         "--aperture-height", type=float, default=None, metavar="MM",
-        help="z extent of the transducer array, centred on the FOV "
-             "(default: the FOV height)",
+        help="z extent of the transducer array, centred on the grid "
+             "(default: the height of the grid, i.e. of the mesh bounding box "
+             "plus one voxel at each end)",
     )
     aperture.add_argument(
         "--num-views", type=int, default=360,
@@ -493,7 +591,7 @@ if __name__ == "__main__":
         "--num-transducers", type=int, default=256, help="transducers per view, along z (default: %(default)s)"
     )
     aperture.add_argument(
-        "--dr", type=float, default=0.1, metavar="MM",
+        "--dr", type=float, default=0.03, metavar="MM",
         help="distance between the radii of the integration spheres (default: %(default)s)",
     )
     aperture.add_argument(
@@ -521,10 +619,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     comm = MPI.COMM_WORLD
-    fov = np.array(args.fov, dtype=float).reshape(3, 2)
-    N = np.array(args.grid, dtype=np.int64)
-    h = (fov[:, 1] - fov[:, 0]) / N
-    check_arguments(parser, args, fov, N)
+    check_arguments(parser, args, comm)
 
     imaging_time = args.start_time + args.time_frame * args.dt
     print0(comm, f"Time frame {args.time_frame}: imaging time {imaging_time:.4f} s")
@@ -538,6 +633,18 @@ if __name__ == "__main__":
     # 1. Optical model on the undeformed mesh.
     tic = timer()
     mesh, c_labels, _, _ = read_mesh_labels(comm, args.mesh)
+
+    # The grid covers the mesh bounding box; checked before the optical solve.
+    fov, N = grid_from_bounding_box(get_boundingbox(mesh), args.voxel_size)
+    h = (fov[:, 1] - fov[:, 0]) / N
+    check_grid(parser, args, comm, fov)
+    print0(
+        comm,
+        f"Grid: {N.tolist()} voxels of {h} mm over x in [{fov[0, 0]:.4f}, "
+        f"{fov[0, 1]:.4f}], y in [{fov[1, 0]:.4f}, {fov[1, 1]:.4f}], z in "
+        f"[{fov[2, 0]:.4f}, {fov[2, 1]:.4f}] mm",
+    )
+
     p0 = optical_p0(
         mesh, c_labels, args.wavelength, imaging_time, args.slit_divergence, args.slit_power
     )
@@ -556,10 +663,11 @@ if __name__ == "__main__":
     # 3-5. PACT data and LSQR reconstruction, on rank 0's GPU.
     p0_true_grid = np.empty(tuple(N), dtype=np.float32)
     p0_recon_grid = np.empty(tuple(N), dtype=np.float32)
+    lsqr_iterations = None
     if comm.rank == 0:
         try:
             p0_true_grid[...] = p0_grid
-            p0_recon_grid[...] = acoustic_inversion(p0_grid, fov, N, args)
+            p0_recon_grid[...], lsqr_iterations = acoustic_inversion(p0_grid, fov, N, args)
         except Exception:
             traceback.print_exc()
             sys.stdout.flush()
@@ -587,3 +695,25 @@ if __name__ == "__main__":
         fid.write_function(p0_true, imaging_time)
         fid.write_function(p0_recon, imaging_time)
     print0(comm, f"Wrote {output} in {timer() - tic:.1f} s")
+
+    # 7. Maximum intensity projections.  After the last collective call, so a
+    # plotting failure on rank 0 cannot leave the other ranks waiting.
+    if comm.rank == 0:
+        figure = os.path.splitext(output)[0] + "_mip.png"
+        rel_error = np.linalg.norm(p0_recon_grid - p0_true_grid) / max(
+            np.linalg.norm(p0_true_grid), np.finfo(np.float32).tiny
+        )
+        height = fov[2, 1] - fov[2, 0] if args.aperture_height is None else args.aperture_height
+        title = (
+            f"Maximum intensity projections of p0, frame {args.time_frame} "
+            f"(t = {imaging_time:g} s), {args.wavelength:g} nm"
+        )
+        subtitle = (
+            f"Cylindrical aperture R = {args.aperture_radius:g} mm, height "
+            f"{height:.4g} mm, {args.num_views} views x {args.num_transducers} "
+            f"transducers, dr = {args.dr:g} mm\nNoise {args.noise_level:.2%} of "
+            f"max|p|; LSQR {lsqr_iterations} iterations, Tikhonov "
+            f"{args.tikhonov:g} ||H||^2; relative L2 error {rel_error:.3f}"
+        )
+        plot_mips(figure, p0_true_grid, p0_recon_grid, fov, title, subtitle)
+        print(f"Wrote {figure}", flush=True)
