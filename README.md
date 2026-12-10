@@ -7,7 +7,8 @@ scripts from **FEniCS 2019.1 + hIPPYlib** to **FEniCSx (DOLFINx) 0.10**. It does
 mobyx/
 ├── mobyx/          the ported package   (import mobyx)
 ├── pipeline2/      the ported scripts
-└── tests/          verification against the legacy stack
+├── tests/          verification against the legacy stack
+└── unit_test/      MPI unit tests (./unit_test/run_tests.sh [max_ranks])
 ```
 
 ## Running it
